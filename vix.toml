@@ -1,0 +1,24 @@
+format = 1
+
+[project]
+name = "vix_registry"
+cxx-standard = "c++20"
+
+[[targets]]
+name = "registry_server"
+kind = "executable"
+sources = ["src/main.cpp", "src/Registry.cpp", "src/Protocol.cpp"]
+[targets.includes]
+private = ["include", "third_party/tomlplusplus"]
+[targets.sdk]
+private = ["TLS"]
+[[targets.package-uses]]
+package = "rix"
+target = "rix"
+visibility = "private"
+
+[[packages]]
+alias = "rix"
+source = "git"
+repository = "https://github.com/rixcpp/rix.git"
+revision = { commit = "c34c1d070b4f560924ead62c3db6725f5a219d5c" }

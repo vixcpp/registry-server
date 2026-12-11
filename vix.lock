@@ -1,0 +1,14 @@
+format = 1
+root-requirements-digest = "sha256:043441472e25f9dc657108e2886cb51ddb3333ff610bba6eda643e7cff297f00"
+
+[[roots]]
+alias = "rix"
+declared = { source = "git", repository = "https://github.com/rixcpp/rix.git", commit = "c34c1d070b4f560924ead62c3db6725f5a219d5c" }
+node = "sha256:4528bf30a76c2347782bcb85582efefb51855e08f7d76e3aff8569961d3d9c5d"
+
+[[nodes]]
+id = "sha256:4528bf30a76c2347782bcb85582efefb51855e08f7d76e3aff8569961d3d9c5d"
+source = "git"
+repository = "https://github.com/rixcpp/rix.git"
+commit = "c34c1d070b4f560924ead62c3db6725f5a219d5c"
+digest = "sha256:7d681bf2503f8e2457da4ce7efb6c79e6aff7bed21efd77623b769753591619e"

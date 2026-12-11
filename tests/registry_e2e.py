@@ -1,0 +1,271 @@
+#!/usr/bin/env python3
+"""Installed Vix publication, signed resolution, acquisition, build and offline reuse."""
+
+import base64
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import ssl
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+
+ROOT = Path(__file__).resolve().parents[1]
+MIRROR = os.environ.get("RIX_GIT_MIRROR")
+if not MIRROR:
+    raise SystemExit("set RIX_GIT_MIRROR to a local Rix Git mirror containing the locked commit")
+
+
+def run(args, cwd, env, success=True, timeout=90):
+    result = subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout)
+    if success != (result.returncode == 0):
+        raise AssertionError(f"{args} returned {result.returncode}\n{result.stdout}\n{result.stderr}")
+    return result
+
+
+def request(url, cert, method="GET", data=None, headers=None):
+    context = ssl.create_default_context(cafile=str(cert))
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, data=data, method=method,
+                                                            headers=headers or {}), context=context,
+                                        timeout=5) as response:
+            return response.status, response.read()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read()
+
+
+with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
+    base = Path(temporary)
+    git_config = base / "gitconfig"
+    git_config.write_text(f'[url "{Path(MIRROR).resolve().as_uri()}"]\n'
+                          '    insteadOf = https://github.com/rixcpp/rix.git\n')
+    env = os.environ.copy()
+    for variable in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(variable, None)
+    for name in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
+        path = base / name.lower()
+        path.mkdir()
+        env[name] = str(path)
+    env["GIT_CONFIG_GLOBAL"] = str(git_config)
+    blocked_tools = base / "blocked-tools"
+    blocked_tools.mkdir()
+    for name in ("cmake", "ninja"):
+        command = blocked_tools / name
+        command.write_text("#!/bin/sh\necho unexpected-build-tool >&2\nexit 99\n")
+        command.chmod(0o755)
+    env["PATH"] = str(blocked_tools) + ":" + env["PATH"]
+    run(["vix", "build", "registry_server", "-r"], ROOT, env)
+    candidates = list((ROOT / ".vix/build").glob("*/backend/registry_server"))
+    assert candidates, "Registry executable was not built"
+    deployment = base / "deployment"
+    deployment.mkdir()
+    executable = deployment / "registry_server"
+    shutil.copy2(candidates[0], executable)
+    shutil.copytree(candidates[0].parent / ".vix-runtime", deployment / ".vix-runtime")
+    service_env = dict(env, PATH="/usr/bin:/bin")
+    private, public = base / "authority.key", base / "authority.pub"
+    run([str(executable), "--generate-key", str(private), str(public)], ROOT, service_env)
+    assert private.stat().st_mode & 0o077 == 0
+    cert, tls_key = base / "server.pem", base / "server.key"
+    run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+         "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+         "-keyout", str(tls_key), "-out", str(cert)], ROOT, env)
+    tls_key.chmod(0o600)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    data_root = base / "data"
+    config = base / "registry.toml"
+    config.write_text(f'format = 1\nregistry-id = "vix"\nauthority-id = "vix-authority"\n'
+                      f'key-id = "local-key"\nport = {port}\n'
+                      f'data-root = "{data_root}"\nsigning-key-file = "{private}"\n'
+                      f'tls-certificate-file = "{cert}"\ntls-private-key-file = "{tls_key}"\n'
+                      'maximum-publication-bytes = 8388608\n'
+                      '[publisher-token-env]\nacme = "VIX_TEST_TOKEN"\n')
+    env["VIX_TEST_TOKEN"] = "publisher-token"
+    env["SSL_CERT_FILE"] = str(cert)
+    endpoint = f"https://localhost:{port}"
+    publishing = base / "publishing.toml"
+    publishing.write_text(f'format = 1\n[registries.vix]\nendpoint = "{endpoint}"\n'
+                          'token_env = "VIX_TEST_TOKEN"\n')
+    env["VIX_PUBLISH_CONFIG"] = str(publishing)
+    registries = base / "registries.toml"
+    registries.write_text(f'format = 1\n[[registry]]\nid = "vix"\n'
+                          f'authority-id = "vix-authority"\nlocations = ["{endpoint}"]\n'
+                          f'[[trusted-key]]\nauthority-id = "vix-authority"\n'
+                          f'key-id = "local-key"\nalgorithm = "ed25519"\n'
+                          f'public-key = "{public.read_bytes().hex()}"\n')
+    env["VIX_REGISTRY_CONFIG"] = str(registries)
+
+    service_env.update({"VIX_TEST_TOKEN": env["VIX_TEST_TOKEN"], "SSL_CERT_FILE": env["SSL_CERT_FILE"]})
+    process = subprocess.Popen([str(executable), str(config)], cwd=deployment, env=service_env,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        for _ in range(100):
+            if process.poll() is not None:
+                raise AssertionError(f"Registry exited at startup: {process.stderr.read()}")
+            try:
+                status, body = request(endpoint + "/health", cert)
+                if status == 200 and json.loads(body) == {"status": "ok"}:
+                    break
+            except (OSError, ssl.SSLError):
+                pass
+            time.sleep(0.05)
+        else:
+            raise AssertionError("Registry health endpoint did not become ready")
+
+        publisher = base / "publisher"
+        (publisher / "include").mkdir(parents=True)
+        (publisher / "src").mkdir()
+        (publisher / "vix.package.toml").write_text(
+            'format = 1\n[package]\nsource = "registry"\nregistry = "vix"\n'
+            'publisher = "acme"\nname = "answer"\nversion = "1.0.0"\n'
+            '[integration]\ntype = "native-vix"\ninclude-roots = ["include"]\n'
+            '[[exports]]\nname = "core"\nproject-target = "answer_core"\n')
+        (publisher / "vix.toml").write_text(
+            'format = 1\n[project]\nname = "answer"\n[[targets]]\nname = "answer_core"\n'
+            'kind = "static"\nsources = ["src/answer.cpp"]\n[targets.includes]\npublic = ["include"]\n')
+        (publisher / "include/answer.hpp").write_text("#pragma once\nint answer();\n")
+        source = publisher / "src/answer.cpp"
+        source.write_text('#include "answer.hpp"\nint answer() { return 42; }\n')
+        invalid = json.dumps({"protocol": "vix-package-publication-v1", "registry": "vix",
+                              "publisher": "acme", "package": "answer", "version": "1.0.0",
+                              "contract_toml": "not TOML = [", "content_id": "sha256:" + "0" * 64,
+                              "content_p10o_base64": ""}).encode()
+        rejected = request(endpoint + "/packages", cert, "POST", invalid,
+                           {"Authorization": "Bearer publisher-token", "Content-Type": "application/json"})
+        assert rejected[0] == 422 and json.loads(rejected[1])["status"] == "invalid_package"
+        rejected = request(endpoint + "/packages", cert, "POST", invalid,
+                           {"Authorization": "Bearer wrong-token", "Content-Type": "application/json"})
+        assert rejected[0] == 401 and json.loads(rejected[1])["status"] == "unauthorized"
+        invalid_object = json.dumps({"protocol": "vix-package-publication-v1", "registry": "vix",
+                                     "publisher": "acme", "package": "answer", "version": "1.0.0",
+                                     "contract_toml": (publisher / "vix.package.toml").read_text(),
+                                     "content_id": "sha256:" + hashlib.sha256(b"not P10O").hexdigest(),
+                                     "content_p10o_base64": base64.b64encode(b"not P10O").decode()}).encode()
+        rejected = request(endpoint + "/packages", cert, "POST", invalid_object,
+                           {"Authorization": "Bearer publisher-token", "Content-Type": "application/json"})
+        assert rejected[0] == 422 and json.loads(rejected[1])["status"] == "invalid_package"
+        assert not (data_root / "metadata/v1/registries/vix/head.toml").exists()
+        published = run(["vix", "publish"], publisher, env)
+        assert "Published acme/answer@1.0.0" in published.stdout
+        retry = run(["vix", "publish"], publisher, env)
+        assert "Up to date acme/answer@1.0.0" in retry.stdout
+        wrong = dict(env, VIX_TEST_TOKEN="wrong-token")
+        run(["vix", "publish"], publisher, wrong, success=False)
+        source.write_text('#include "answer.hpp"\nint answer() { return 43; }\n')
+        run(["vix", "publish"], publisher, env, success=False)
+        source.write_text('#include "answer.hpp"\nint answer() { return 42; }\n')
+
+        consumer = base / "consumer"
+        consumer.mkdir()
+        (consumer / "vix.toml").write_text('format = 1\n[project]\nname = "consumer"\n'
+                                          '[[targets]]\nname = "app"\nkind = "executable"\n'
+                                          'sources = ["main.cpp"]\n')
+        (consumer / "main.cpp").write_text('#include <answer.hpp>\n'
+                                            'int main() { return answer() == 42 ? 0 : 1; }\n')
+        added = run(["vix", "add", "acme/answer", "--registry", "vix",
+                     "--version", "exact=1.0.0"], consumer, env)
+        assert "answer" in added.stdout, added.stdout
+        lock = (consumer / "vix.lock").read_text()
+        assert 'registry = "vix"' in lock and "sha256:" in lock
+        objects = list((data_root / "objects/sha256").glob("*/*"))
+        assert len(objects) == 1
+        saved = objects[0].read_bytes()
+        objects[0].write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
+        run(["vix", "install"], consumer, env, success=False)
+        objects[0].write_bytes(saved)
+        run(["vix", "install"], consumer, env)
+        run(["vix", "build", "app"], consumer, env)
+        run(["vix", "run", "app"], consumer, env)
+        run(["vix", "install", "--offline"], consumer, env)
+        assert any(path.name == "app" for path in (consumer / ".vix/build").rglob("app"))
+
+        package_manifest = publisher / "vix.package.toml"
+        package_manifest.write_text(package_manifest.read_text().replace('version = "1.0.0"',
+                                                                 'version = "1.1.0"'))
+        source.write_text('#include "answer.hpp"\nint answer() { return 44; }\n')
+        upgraded = run(["vix", "publish"], publisher, env)
+        assert "Published acme/answer@1.1.0" in upgraded.stdout
+        compatible = base / "compatible"
+        compatible.mkdir()
+        (compatible / "vix.toml").write_text('format = 1\n[project]\nname = "compatible"\n'
+                                            '[[targets]]\nname = "app"\nkind = "executable"\n'
+                                            'sources = ["main.cpp"]\n')
+        (compatible / "main.cpp").write_text('#include <answer.hpp>\n'
+                                              'int main() { return answer() == 44 ? 0 : 1; }\n')
+        run(["vix", "add", "acme/answer", "--registry", "vix",
+             "--version", "compatible=1.0.0"], compatible, env)
+        assert 'version = "1.1.0"' in (compatible / "vix.lock").read_text()
+        run(["vix", "build", "app"], compatible, env)
+        run(["vix", "run", "app"], compatible, env)
+
+        wrapper = base / "wrapper"
+        (wrapper / "include").mkdir(parents=True)
+        (wrapper / "src").mkdir()
+        dependency = ('[[packages]]\nalias = "answer"\nsource = "registry"\n'
+                      'registry = "vix"\npublisher = "acme"\nname = "answer"\n'
+                      'requirement = { exact = "1.0.0" }\n')
+        (wrapper / "vix.package.toml").write_text(
+            'format = 1\n[package]\nsource = "registry"\nregistry = "vix"\n'
+            'publisher = "acme"\nname = "wrapper"\nversion = "1.0.0"\n'
+            '[integration]\ntype = "native-vix"\ninclude-roots = ["include"]\n'
+            '[[exports]]\nname = "core"\nproject-target = "wrapper_core"\n' + dependency)
+        (wrapper / "vix.toml").write_text(
+            'format = 1\n[project]\nname = "wrapper"\n[[targets]]\nname = "wrapper_core"\n'
+            'kind = "static"\nsources = ["src/wrapper.cpp"]\n'
+            '[targets.includes]\npublic = ["include"]\n'
+            '[[targets.package-uses]]\npackage = "answer"\ntarget = "core"\n'
+            'visibility = "public"\n' + dependency)
+        (wrapper / "include/wrapper.hpp").write_text('#pragma once\nint wrapper();\n')
+        (wrapper / "src/wrapper.cpp").write_text('#include <wrapper.hpp>\n#include <answer.hpp>\n'
+                                                  'int wrapper() { return answer() + 1; }\n')
+        run(["vix", "publish"], wrapper, env)
+        transitive = base / "transitive"
+        transitive.mkdir()
+        (transitive / "vix.toml").write_text('format = 1\n[project]\nname = "transitive"\n'
+                                           '[[targets]]\nname = "app"\nkind = "executable"\n'
+                                           'sources = ["main.cpp"]\n')
+        (transitive / "main.cpp").write_text('#include <wrapper.hpp>\n'
+                                             'int main() { return wrapper() == 43 ? 0 : 1; }\n')
+        run(["vix", "add", "acme/wrapper", "--registry", "vix",
+             "--version", "exact=1.0.0"], transitive, env)
+        assert (transitive / "vix.lock").read_text().count('source = "registry"') >= 2
+        run(["vix", "build", "app"], transitive, env)
+        run(["vix", "run", "app"], transitive, env)
+        run(["vix", "install", "--offline"], transitive, env)
+
+        head = data_root / "metadata/v1/registries/vix/head.toml"
+        original = head.read_bytes()
+        head.write_bytes(original.replace(b'signature = "', b'signature = "00', 1))
+        run(["vix", "update"], consumer, env, success=False)
+        head.write_bytes(original)
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=15) == 0, process.stderr.read()
+        process = subprocess.Popen([str(executable), str(config)], cwd=deployment, env=service_env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(100):
+            try:
+                if request(endpoint + "/health", cert)[0] == 200:
+                    break
+            except OSError:
+                time.sleep(0.05)
+        else:
+            raise AssertionError("Registry did not reload persisted metadata")
+        assert request(endpoint + "/metadata/v1/registries/vix/head.toml", cert)[0] == 200
+        print("Registry end-to-end passed: two versions, transitive dependency, signed resolution, integrity rejection, build, run, offline reuse, restart")
+    finally:
+        if process.poll() is None:
+            process.send_signal(signal.SIGTERM)
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)

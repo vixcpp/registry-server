@@ -1,0 +1,13 @@
+format = 1
+registry-id = "vix"
+authority-id = "vix-authority"
+key-id = "local-key"
+port = 8443
+data-root = "/private/path/registry-data"
+signing-key-file = "/private/path/authority.key"
+tls-certificate-file = "/private/path/server.pem"
+tls-private-key-file = "/private/path/server.key"
+maximum-publication-bytes = 8388608
+
+[publisher-token-env]
+acme = "VIX_REGISTRY_ACME_TOKEN"

@@ -1,0 +1,534 @@
+#include <registry/Registry.hpp>
+
+#include <toml.hpp>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
+#include <sstream>
+#include <stdexcept>
+#include <system_error>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace registry
+{
+  namespace
+  {
+    namespace fs = std::filesystem;
+    std::atomic<std::uint64_t> temporary_id{0};
+    std::string read_file(const fs::path &path)
+    {
+      std::ifstream input(path, std::ios::binary);
+      if (!input) throw std::runtime_error("cannot read Registry state");
+      std::string value{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+      if (input.bad()) throw std::runtime_error("cannot read Registry state");
+      return value;
+    }
+    void sync_directory(const fs::path &path)
+    {
+      int fd = ::open(path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+      if (fd < 0) throw std::system_error(errno, std::generic_category(), "open Registry directory");
+      int status = ::fsync(fd);
+      int error = errno;
+      ::close(fd);
+      if (status) throw std::system_error(error, std::generic_category(), "sync Registry directory");
+    }
+    void sync_tree(const fs::path &root, fs::path directory)
+    {
+      while (true)
+      {
+        sync_directory(directory);
+        if (directory == root) break;
+        auto parent = directory.parent_path();
+        if (parent == directory || parent.empty())
+          throw std::runtime_error("Registry directory escaped its data root");
+        directory = std::move(parent);
+      }
+    }
+    fs::path write_temporary(const fs::path &target, std::string_view value)
+    {
+      auto temp = target.string() + ".pending." + std::to_string(::getpid()) + "." +
+                  std::to_string(temporary_id.fetch_add(1));
+      int fd = ::open(temp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+      if (fd < 0) throw std::system_error(errno, std::generic_category(), "create Registry temporary file");
+      try
+      {
+        auto remaining = value;
+        while (!remaining.empty())
+        {
+          auto n = ::write(fd, remaining.data(), remaining.size());
+          if (n < 0 && errno == EINTR) continue;
+          if (n <= 0) throw std::system_error(errno, std::generic_category(), "write Registry file");
+          remaining.remove_prefix(static_cast<std::size_t>(n));
+        }
+        if (::fsync(fd)) throw std::system_error(errno, std::generic_category(), "sync Registry file");
+        if (::close(fd)) { fd = -1; throw std::system_error(errno, std::generic_category(), "close Registry file"); }
+        fd = -1;
+        return temp;
+      }
+      catch (...)
+      {
+        if (fd >= 0) ::close(fd);
+        std::error_code ignored;
+        fs::remove(temp, ignored);
+        throw;
+      }
+    }
+    std::string string_at(const toml::table &table, std::string_view name)
+    {
+      auto value = table[name].value<std::string>();
+      if (!value) throw std::invalid_argument("missing Registry configuration or metadata field");
+      return *value;
+    }
+    std::uint64_t sequence_at(const toml::table &table, std::string_view name)
+    {
+      auto value = table[name].value<std::int64_t>();
+      if (!value || *value < 0) throw std::invalid_argument("invalid Registry sequence");
+      return static_cast<std::uint64_t>(*value);
+    }
+    rix::Response status(unsigned code, std::string_view value)
+    {
+      rix::Response response;
+      return response.status(code).json("status", value);
+    }
+    bool token_equal(std::string_view a, std::string_view b)
+    {
+      return a.size() == b.size() && CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
+    }
+    bool version_less(const Release &a, const Release &b)
+    {
+      auto split = [](std::string_view version)
+      {
+        std::array<std::uint64_t, 3> parts{};
+        for (int i = 0; i < 3; ++i)
+        {
+          auto dot = version.find('.');
+          auto piece = version.substr(0, dot);
+          parts[i] = std::stoull(std::string(piece));
+          if (i < 2) version.remove_prefix(dot + 1);
+        }
+        return parts;
+      };
+      auto av = split(a.version), bv = split(b.version);
+      if (av != bv) return av < bv;
+      auto ap = a.version.find('-'), bp = b.version.find('-');
+      if ((ap == a.version.npos) != (bp == b.version.npos)) return ap != a.version.npos;
+      return a.version.substr(ap == a.version.npos ? a.version.size() : ap + 1) <
+             b.version.substr(bp == b.version.npos ? b.version.size() : bp + 1);
+    }
+  }
+
+  Config load_config(const fs::path &path)
+  {
+    auto doc = toml::parse_file(path.string());
+    if (sequence_at(doc, "format") != 1) throw std::invalid_argument("Registry config format must be 1");
+    Config config;
+    config.registry_id = string_at(doc, "registry-id");
+    config.authority_id = string_at(doc, "authority-id");
+    config.key_id = string_at(doc, "key-id");
+    if (!valid_registry_id(config.registry_id) || !valid_name(config.authority_id) || !valid_name(config.key_id))
+      throw std::invalid_argument("invalid Registry or signing identity");
+    auto resolve = [&](std::string_view name)
+    {
+      fs::path value = string_at(doc, name);
+      return value.is_absolute() ? value : fs::absolute(path.parent_path() / value);
+    };
+    config.root = resolve("data-root");
+    config.private_key = resolve("signing-key-file");
+    config.certificate = resolve("tls-certificate-file");
+    config.tls_key = resolve("tls-private-key-file");
+    auto port = sequence_at(doc, "port");
+    if (!port || port > 65535) throw std::invalid_argument("invalid Registry port");
+    config.port = static_cast<std::uint16_t>(port);
+    if (auto limit = doc["maximum-publication-bytes"].value<std::int64_t>())
+    {
+      if (*limit < 1024 || *limit > 32 * 1024 * 1024)
+        throw std::invalid_argument("publication limit must be 1 KiB..32 MiB");
+      config.maximum_publication_bytes = static_cast<std::size_t>(*limit);
+    }
+    auto *tokens = doc["publisher-token-env"].as_table();
+    if (!tokens || tokens->empty()) throw std::invalid_argument("publisher tokens are required");
+    for (const auto &[publisher, node] : *tokens)
+    {
+      auto variable = node.value<std::string>();
+      if (!valid_name(publisher.str()) || !variable || variable->empty())
+        throw std::invalid_argument("invalid publisher token mapping");
+      auto *token = std::getenv(variable->c_str());
+      if (!token || !*token || std::string_view(token).find_first_of("\r\n") != std::string_view::npos)
+        throw std::invalid_argument("publisher token environment variable is missing or malformed");
+      config.publisher_tokens.emplace(publisher.str(), token);
+    }
+    return config;
+  }
+
+  Registry::Registry(Config config) : config_(std::move(config))
+  {
+    std::error_code error;
+    if (fs::is_symlink(fs::symlink_status(config_.root, error)))
+      throw std::runtime_error("Registry data root cannot be a symlink");
+    error.clear();
+    fs::create_directories(config_.root, error);
+    if (error || !fs::is_directory(config_.root)) throw std::runtime_error("cannot create Registry data root");
+    fs::permissions(config_.root, fs::perms::owner_all, fs::perm_options::replace);
+    sync_directory(config_.root.parent_path());
+    auto key_status = fs::symlink_status(config_.private_key);
+    if (!fs::is_regular_file(key_status) ||
+        (key_status.permissions() & (fs::perms::group_all | fs::perms::others_all)) != fs::perms::none)
+      throw std::runtime_error("signing key must be a private regular file");
+    auto tls_status = fs::symlink_status(config_.tls_key);
+    if (!fs::is_regular_file(tls_status) ||
+        (tls_status.permissions() & (fs::perms::group_all | fs::perms::others_all)) != fs::perms::none)
+      throw std::runtime_error("TLS key must be a private regular file");
+    auto bytes = read_file(config_.private_key);
+    if (bytes.size() != signing_key_.size()) throw std::runtime_error("Ed25519 signing key must be 32 raw bytes");
+    std::copy(bytes.begin(), bytes.end(), signing_key_.begin());
+    load_state();
+  }
+
+  fs::path Registry::object_path(std::string_view digest) const
+  { return fs::path("objects/sha256") / std::string(digest.substr(7, 2)) / std::string(digest.substr(9)); }
+  fs::path Registry::snapshot_base(std::uint64_t sequence, std::string_view digest) const
+  { return fs::path("metadata/v1/registries") / config_.registry_id / "snapshots" /
+           std::to_string(sequence) / "sha256" / std::string(digest.substr(7)); }
+  std::string Registry::read_relative(const fs::path &relative) const
+  { return read_file(config_.root / relative); }
+
+  void Registry::write_immutable(const fs::path &relative, std::string_view data)
+  {
+    auto path = config_.root / relative;
+    fs::create_directories(path.parent_path());
+    auto existing = fs::symlink_status(path);
+    if (fs::exists(existing))
+    {
+      if (!fs::is_regular_file(existing)) throw std::runtime_error("immutable Registry path is not a regular file");
+      if (read_file(path) != data) throw std::runtime_error("immutable Registry path collision");
+      return;
+    }
+    auto temp = write_temporary(path, data);
+    if (::link(temp.c_str(), path.c_str()))
+    {
+      int code = errno;
+      fs::remove(temp);
+      if (code == EEXIST && read_file(path) == data) return;
+      throw std::system_error(code, std::generic_category(), "publish immutable Registry file");
+    }
+    fs::remove(temp);
+    sync_tree(config_.root, path.parent_path());
+  }
+  void Registry::replace_head(std::string_view data)
+  {
+    auto path = config_.root / "metadata/v1/registries" / config_.registry_id / "head.toml";
+    fs::create_directories(path.parent_path());
+    auto temp = write_temporary(path, data);
+    if (::rename(temp.c_str(), path.c_str()))
+    {
+      int code = errno;
+      fs::remove(temp);
+      throw std::system_error(code, std::generic_category(), "commit Registry head");
+    }
+    sync_tree(config_.root, path.parent_path());
+  }
+  std::string Registry::sign(std::string_view payload) const
+  {
+    EVP_PKEY *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+        signing_key_.data(), signing_key_.size());
+    if (!key) throw std::runtime_error("Registry Ed25519 key is invalid");
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    std::array<unsigned char, 64> signature{};
+    std::size_t length = signature.size();
+    bool okay = context && EVP_DigestSignInit(context, nullptr, nullptr, nullptr, key) == 1 &&
+        EVP_DigestSign(context, signature.data(), &length,
+            reinterpret_cast<const unsigned char *>(payload.data()), payload.size()) == 1 &&
+        length == signature.size();
+    EVP_MD_CTX_free(context);
+    EVP_PKEY_free(key);
+    if (!okay) throw std::runtime_error("Registry metadata signing failed");
+    return hex({reinterpret_cast<const char *>(signature.data()), signature.size()});
+  }
+
+  void Registry::publish_snapshot()
+  {
+    const auto next = sequence_ + 1;
+    std::vector<std::tuple<std::string, std::string, std::string>> entries;
+    for (const auto &[key, releases] : releases_)
+    {
+      for (const auto &release : releases)
+      {
+        auto path = config_.root / object_path(release.content_id);
+        if (sha256_id(read_file(path)) != release.content_id)
+          throw std::runtime_error("candidate metadata refers to corrupt content");
+      }
+      entries.emplace_back(key.first, key.second,
+          observation_digest(config_.registry_id, key.first, key.second, next, releases));
+    }
+    auto snapshot = snapshot_digest(config_.registry_id, next, entries);
+    auto base = snapshot_base(next, snapshot);
+    std::string manifest = "format = 1\nregistry-id = " + toml_quote(config_.registry_id) +
+        "\nsequence = " + std::to_string(next) + "\npackages = [";
+    for (std::size_t i = 0; i < entries.size(); ++i)
+    {
+      if (i) manifest += ", ";
+      const auto &[publisher, package, digest] = entries[i];
+      manifest += "{ publisher = " + toml_quote(publisher) + ", package-name = " +
+                  toml_quote(package) + ", observation-digest = " + toml_quote(digest) + " }";
+    }
+    manifest += "]\n";
+    write_immutable(base / "snapshot.toml", manifest);
+    for (const auto &[key, releases] : releases_)
+    {
+      std::string content = "format = 1\nregistry-id = " + toml_quote(config_.registry_id) +
+          "\nsequence = " + std::to_string(next) + "\nsnapshot-digest = " + toml_quote(snapshot) +
+          "\npublisher = " + toml_quote(key.first) + "\npackage-name = " + toml_quote(key.second) + "\n";
+      for (const auto &release : releases)
+      {
+        content += "\n[[releases]]\nversion = " + toml_quote(release.version) +
+                   "\ncontent-id = " + toml_quote(release.content_id) +
+                   "\ncontract = " + toml_quote(release.contract) + "\n";
+      }
+      write_immutable(base / "publishers" / key.first / "packages" / (key.second + ".toml"), content);
+    }
+    auto payload = head_payload(config_.registry_id, next, snapshot, config_.authority_id, config_.key_id);
+    auto head = "format = 1\nregistry-id = " + toml_quote(config_.registry_id) +
+        "\nsequence = " + std::to_string(next) + "\nsnapshot-digest = " + toml_quote(snapshot) +
+        "\nauthority-id = " + toml_quote(config_.authority_id) + "\nkey-id = " +
+        toml_quote(config_.key_id) + "\nsignature = " + toml_quote(sign(payload)) + "\n";
+    replace_head(head);
+    sequence_ = next;
+    snapshot_id_ = snapshot;
+  }
+
+  void Registry::load_state()
+  {
+    auto head_path = config_.root / "metadata/v1/registries" / config_.registry_id / "head.toml";
+    if (!fs::exists(head_path)) return;
+    auto head = toml::parse(read_file(head_path));
+    auto registry = string_at(head, "registry-id"), authority = string_at(head, "authority-id");
+    auto key = string_at(head, "key-id"), digest = string_at(head, "snapshot-digest");
+    auto sequence = sequence_at(head, "sequence");
+    if (registry != config_.registry_id || authority != config_.authority_id ||
+        key != config_.key_id || !valid_digest(digest) || !sequence)
+      throw std::runtime_error("Registry head identity or sequence is invalid");
+    auto expected_signature = sign(head_payload(registry, sequence, digest, authority, key));
+    if (expected_signature != string_at(head, "signature"))
+      throw std::runtime_error("Registry head signature is invalid for configured key");
+    auto base = snapshot_base(sequence, digest);
+    auto manifest = toml::parse(read_relative(base / "snapshot.toml"));
+    auto *entries = manifest["packages"].as_array();
+    if (!entries || string_at(manifest, "registry-id") != registry ||
+        sequence_at(manifest, "sequence") != sequence)
+      throw std::runtime_error("Registry snapshot is invalid");
+    std::vector<std::tuple<std::string, std::string, std::string>> manifest_entries;
+    for (const auto &node : *entries)
+    {
+      auto *entry = node.as_table();
+      if (!entry) throw std::runtime_error("Registry snapshot entry is invalid");
+      auto publisher = string_at(*entry, "publisher"), package = string_at(*entry, "package-name");
+      auto observation = string_at(*entry, "observation-digest");
+      if (!valid_name(publisher) || !valid_name(package) || !valid_digest(observation))
+        throw std::runtime_error("Registry snapshot identity is invalid");
+      manifest_entries.emplace_back(publisher, package, observation);
+      auto document = toml::parse(read_relative(base / "publishers" / publisher / "packages" / (package + ".toml")));
+      if (string_at(document, "registry-id") != registry || sequence_at(document, "sequence") != sequence ||
+          string_at(document, "snapshot-digest") != digest || string_at(document, "publisher") != publisher ||
+          string_at(document, "package-name") != package)
+        throw std::runtime_error("Registry observation binding is invalid");
+      auto *releases = document["releases"].as_array();
+      if (!releases) throw std::runtime_error("Registry observation has no releases");
+      std::vector<Release> loaded;
+      for (const auto &item : *releases)
+      {
+        auto *record = item.as_table();
+        if (!record) throw std::runtime_error("Registry release is invalid");
+        Release release{string_at(*record, "version"), string_at(*record, "content-id"), string_at(*record, "contract")};
+        if (!valid_version(release.version) || !valid_digest(release.content_id) ||
+            sha256_id(read_relative(object_path(release.content_id))) != release.content_id)
+          throw std::runtime_error("Registry release content is invalid");
+        (void)contract_semantics(release.contract);
+        loaded.push_back(std::move(release));
+      }
+      if (!std::is_sorted(loaded.begin(), loaded.end(), version_less) ||
+          observation_digest(registry, publisher, package, sequence, loaded) != observation)
+        throw std::runtime_error("Registry observation digest is invalid");
+      releases_.emplace(PackageKey{publisher, package}, std::move(loaded));
+    }
+    if (!std::is_sorted(manifest_entries.begin(), manifest_entries.end()) ||
+        snapshot_digest(registry, sequence, manifest_entries) != digest)
+      throw std::runtime_error("Registry snapshot digest is invalid");
+    sequence_ = sequence;
+    snapshot_id_ = digest;
+  }
+
+  rix::Response Registry::publish(rix::Request &request)
+  {
+    std::string body;
+    body.reserve(std::min(config_.maximum_publication_bytes, std::size_t{65536}));
+    std::array<std::byte, 16384> buffer{};
+    for (;;)
+    {
+      auto received = request.read_body(buffer);
+      if (!received) return status(400, "invalid_package");
+      auto chunk = received.take();
+      if (chunk.bytes > config_.maximum_publication_bytes - body.size())
+        return status(413, "invalid_package");
+      body.append(reinterpret_cast<const char *>(buffer.data()), chunk.bytes);
+      if (chunk.end) break;
+    }
+    try
+    {
+      auto value = rix::Json::parse(body);
+      if (!value.is_object() || value.size() != 8 ||
+          value.at("protocol") != "vix-package-publication-v1") return status(400, "invalid_package");
+      for (auto key : {"registry", "publisher", "package", "version", "contract_toml", "content_id", "content_p10o_base64"})
+        if (!value.contains(key) || !value.at(key).is_string()) return status(400, "invalid_package");
+      auto registry_id = value.at("registry").get<std::string>();
+      auto publisher = value.at("publisher").get<std::string>();
+      auto package = value.at("package").get<std::string>();
+      auto version = value.at("version").get<std::string>();
+      auto content_id = value.at("content_id").get<std::string>();
+      auto contract = value.at("contract_toml").get<std::string>();
+      if (registry_id != config_.registry_id || !valid_name(publisher) || !valid_name(package) ||
+          !valid_version(version) || !valid_digest(content_id)) return status(422, "invalid_package");
+      auto *authorized = request.context("publisher");
+      if (!authorized || *authorized != publisher) return status(401, "unauthorized");
+      auto parsed = toml::parse(contract);
+      auto *identity = parsed["package"].as_table();
+      if (!identity || string_at(*identity, "source") != "registry" ||
+          string_at(*identity, "registry") != registry_id ||
+          string_at(*identity, "publisher") != publisher ||
+          string_at(*identity, "name") != package ||
+          string_at(*identity, "version") != version) return status(422, "invalid_package");
+      (void)contract_semantics(contract);
+      auto content = decode_base64(value.at("content_p10o_base64").get_ref<const std::string &>());
+      if (!valid_package_object(content)) return status(422, "invalid_package");
+      if (sha256_id(content) != content_id) return status(200, "content_mismatch");
+      std::lock_guard lock(mutex_);
+      if (!storage_healthy_) return status(500, "registry_error");
+      auto key = PackageKey{publisher, package};
+      auto found = releases_.find(key);
+      if (found != releases_.end())
+      {
+        auto existing = std::find_if(found->second.begin(), found->second.end(), [&](const Release &item)
+          { return item.version == version; });
+        if (existing != found->second.end())
+        {
+          if (existing->content_id != content_id || existing->contract != contract)
+            return status(409, "version_conflict");
+          auto object = config_.root / object_path(content_id);
+          if (fs::exists(object) && sha256_id(read_file(object)) != content_id)
+            return status(500, "registry_error");
+          write_immutable(object_path(content_id), content);
+          return status(200, "already_exists_same_content");
+        }
+      }
+      write_immutable(object_path(content_id), content);
+      auto &releases = releases_[key];
+      releases.push_back(Release{version, content_id, contract});
+      std::sort(releases.begin(), releases.end(), version_less);
+      try { publish_snapshot(); }
+      catch (...)
+      {
+        // The head rename may have succeeded even if its directory sync
+        // reported an error. Reconstruct the visible state before accepting
+        // another publication; an unreadable state makes this process read-only.
+        releases_.clear();
+        sequence_ = 0;
+        snapshot_id_.clear();
+        try { load_state(); }
+        catch (...) { storage_healthy_ = false; }
+        return status(500, "registry_error");
+      }
+      return status(201, "accepted");
+    }
+    catch (const std::invalid_argument &) { return status(422, "invalid_package"); }
+    catch (const rix::Json::exception &) { return status(400, "invalid_package"); }
+    catch (const toml::parse_error &) { return status(422, "invalid_package"); }
+    catch (const std::exception &) { return status(500, "registry_error"); }
+  }
+
+  rix::Response Registry::metadata(const rix::Request &request)
+  {
+    if (request.param("registry") != config_.registry_id) return status(404, "not_found");
+    std::lock_guard lock(mutex_);
+    if (!storage_healthy_) return status(500, "registry_error");
+    if (!sequence_) return status(404, "not_found");
+    fs::path path;
+    auto sequence = request.param("sequence"), digest = request.param("digest");
+    if (sequence.empty()) path = fs::path("metadata/v1/registries") / config_.registry_id / "head.toml";
+    else
+    {
+      if (sequence.empty() || (sequence.size() > 1 && sequence.front() == '0') ||
+          !std::all_of(sequence.begin(), sequence.end(), [](char ch) { return ch >= '0' && ch <= '9'; }) ||
+          !valid_digest("sha256:" + std::string(digest)))
+        return status(404, "not_found");
+      path = fs::path("metadata/v1/registries") / config_.registry_id /
+             "snapshots" / std::string(sequence) / "sha256" / std::string(digest);
+      if (request.param("publisher").empty()) path /= "snapshot.toml";
+      else
+      {
+        auto publisher = request.param("publisher"), name = request.param("name");
+        if (!valid_name(publisher) || !name.ends_with(".toml") ||
+            !valid_name(name.substr(0, name.size() - 5))) return status(404, "not_found");
+        path /= fs::path("publishers") / std::string(publisher) / "packages" / std::string(name);
+      }
+    }
+    if (!fs::is_regular_file(config_.root / path)) return status(404, "not_found");
+    rix::Response response;
+    return response.file((config_.root / path).string(), "application/toml");
+  }
+  rix::Response Registry::object(const rix::Request &request)
+  {
+    rix::Validation fields{request};
+    fields.param("prefix", 2, 2).param("digest", 62, 62);
+    if (auto error = fields.error()) return *error;
+    auto prefix = request.param("prefix"), suffix = request.param("digest");
+    auto digest = "sha256:" + std::string(prefix) + std::string(suffix);
+    if (!valid_digest(digest) || prefix.size() != 2) return status(404, "not_found");
+    std::lock_guard lock(mutex_);
+    if (!storage_healthy_) return status(500, "registry_error");
+    auto path = config_.root / object_path(digest);
+    if (!fs::is_regular_file(path)) return status(404, "not_found");
+    if (sha256_id(read_file(path)) != digest) return status(500, "registry_error");
+    rix::Response response;
+    return response.file(path.string(), "application/octet-stream");
+  }
+  void Registry::register_routes(rix::App &app)
+  {
+    auto guarded_metadata = [this](const rix::Request &request)
+    {
+      try { return metadata(request); }
+      catch (const std::exception &) { return status(500, "registry_error"); }
+    };
+    app.get("/health", [] { return rix::json("status", "ok"); });
+    app.stream_post("/packages", [this](rix::Request &request) { return publish(request); },
+      [this](rix::Request &request, rix::Next &next)
+      {
+        auto authorization = request.header("Authorization");
+        if (!authorization.starts_with("Bearer ")) return status(401, "unauthorized");
+        auto token = authorization.substr(7);
+        for (const auto &[publisher, configured] : config_.publisher_tokens)
+          if (token_equal(token, configured))
+          { request.set("publisher", publisher); return next(); }
+        return status(401, "unauthorized");
+      });
+    app.get("/metadata/v1/registries/{registry}/head.toml",
+      guarded_metadata);
+    app.get("/metadata/v1/registries/{registry}/snapshots/{sequence}/sha256/{digest}/snapshot.toml",
+      guarded_metadata);
+    app.get("/metadata/v1/registries/{registry}/snapshots/{sequence}/sha256/{digest}/publishers/{publisher}/packages/{name}",
+      guarded_metadata);
+    app.get("/objects/sha256/{prefix}/{digest}",
+      [this](const rix::Request &request)
+      {
+        try { return object(request); }
+        catch (const std::exception &) { return status(500, "registry_error"); }
+      });
+  }
+}

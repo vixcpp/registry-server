@@ -1,0 +1,42 @@
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <vector>
+
+namespace registry
+{
+  struct Release
+  {
+    std::string version;
+    std::string content_id;
+    std::string contract;
+  };
+
+  struct Publication
+  {
+    std::string publisher;
+    std::string package;
+    Release release;
+    std::string content;
+  };
+
+  bool valid_name(std::string_view value);
+  bool valid_registry_id(std::string_view value);
+  bool valid_version(std::string_view value);
+  bool valid_digest(std::string_view value);
+  std::string sha256_id(std::string_view bytes);
+  std::string hex(std::string_view bytes);
+  std::string decode_base64(std::string_view bytes);
+  bool valid_package_object(std::string_view bytes);
+  std::string contract_semantics(std::string_view contract);
+  std::string observation_digest(std::string_view registry, std::string_view publisher,
+      std::string_view package, std::uint64_t sequence, const std::vector<Release> &releases);
+  std::string snapshot_digest(std::string_view registry, std::uint64_t sequence,
+      const std::vector<std::tuple<std::string, std::string, std::string>> &entries);
+  std::string head_payload(std::string_view registry, std::uint64_t sequence,
+      std::string_view snapshot, std::string_view authority, std::string_view key);
+  std::string toml_quote(std::string_view value);
+}
