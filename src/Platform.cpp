@@ -10,6 +10,7 @@ namespace registry
     register_publisher_routes(app);
     register_token_routes(app);
     register_authorization_routes(app);
+    register_admin_routes(app);
   }
 
 }

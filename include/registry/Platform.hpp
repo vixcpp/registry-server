@@ -20,7 +20,7 @@ namespace registry
     void register_routes(rix::App &app);
     bool authorize_publication(std::string_view token, std::string_view publisher,
                                std::string_view package, std::string_view version,
-                               std::string_view content_id);
+                               std::string_view content_id, bool consume = true);
   private:
     struct Account
     {
@@ -39,6 +39,7 @@ namespace registry
     void register_publisher_routes(rix::App &app);
     void register_token_routes(rix::App &app);
     void register_authorization_routes(rix::App &app);
+    void register_admin_routes(rix::App &app);
     const Config &config_;
     Database &database_;
   };

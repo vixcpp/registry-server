@@ -165,6 +165,42 @@ namespace registry
         throw std::invalid_argument("publication limit must be 1 KiB..32 MiB");
       config.maximum_publication_bytes = static_cast<std::size_t>(*limit);
     }
+    if (auto limit = doc["maximum-packages-per-publisher"].value<std::int64_t>())
+    {
+      if (*limit < 1 || *limit > 100000)
+        throw std::invalid_argument("publisher package limit must be 1..100000");
+      config.maximum_packages_per_publisher = static_cast<std::size_t>(*limit);
+    }
+    if (auto limit = doc["maximum-versions-per-package"].value<std::int64_t>())
+    {
+      if (*limit < 1 || *limit > 100000)
+        throw std::invalid_argument("package version limit must be 1..100000");
+      config.maximum_versions_per_package = static_cast<std::size_t>(*limit);
+    }
+    if (auto limit = doc["maximum-publisher-bytes"].value<std::int64_t>())
+    {
+      if (*limit < 1024 || *limit > 1024LL * 1024 * 1024 * 1024)
+        throw std::invalid_argument("publisher byte limit must be 1 KiB..1 TiB");
+      config.maximum_publisher_bytes = static_cast<std::uint64_t>(*limit);
+    }
+    if (auto *server = doc["server"].as_table())
+    {
+      auto number = [&](std::string_view name, std::int64_t minimum, std::int64_t maximum,
+                        std::size_t current) -> std::size_t
+      {
+        auto value = (*server)[name].value<std::int64_t>();
+        if (!value) return current;
+        if (*value < minimum || *value > maximum)
+          throw std::invalid_argument("invalid Registry server resource limit");
+        return static_cast<std::size_t>(*value);
+      };
+      config.max_active_connections = number("max-active-connections", 1, 1024,
+                                             config.max_active_connections);
+      config.handler_workers = number("handler-workers", 1, 64, config.handler_workers);
+      config.pending_handlers = number("pending-handlers", 0, 1024, config.pending_handlers);
+      config.operation_timeout_ms = static_cast<std::uint32_t>(number(
+          "operation-timeout-ms", 1, 30000, config.operation_timeout_ms));
+    }
     if (auto *tokens = doc["publisher-token-env"].as_table())
       for (const auto &[publisher, node] : *tokens)
       {
@@ -460,7 +496,7 @@ namespace registry
       if (registry_id != config_.registry_id || !valid_name(publisher) || !valid_name(package) ||
           !valid_version(version) || !valid_digest(content_id)) return status(422, "invalid_package");
       if (!platform_->authorize_publication(authorization.substr(7), publisher,
-                                            package, version, content_id))
+                                            package, version, content_id, false))
         return status(401, "unauthorized");
       auto parsed = toml::parse(contract);
       auto *identity = parsed["package"].as_table();
@@ -469,10 +505,13 @@ namespace registry
           string_at(*identity, "publisher") != publisher ||
           string_at(*identity, "name") != package ||
           string_at(*identity, "version") != version) return status(422, "invalid_package");
-      (void)contract_semantics(contract);
+      const auto expected_contract_semantics = contract_semantics(contract);
       auto content = decode_base64(value.at("content_p10o_base64").get_ref<const std::string &>());
       if (!valid_package_object(content)) return status(422, "invalid_package");
       if (sha256_id(content) != content_id) return status(200, "content_mismatch");
+      const auto embedded_contract = package_file_content(content, "vix.package.toml", 65536);
+      if (!embedded_contract || contract_semantics(*embedded_contract) != expected_contract_semantics)
+        return status(422, "invalid_package");
       std::lock_guard lock(mutex_);
       if (!storage_healthy_) return status(500, "registry_error");
       auto key = PackageKey{publisher, package};
@@ -483,6 +522,9 @@ namespace registry
           { return item.version == version; });
         if (existing != found->second.end())
         {
+          if (!platform_->authorize_publication(authorization.substr(7), publisher,
+                                                package, version, content_id))
+            return status(401, "unauthorized");
           if (existing->content_id != content_id || existing->contract != contract)
             return status(409, "version_conflict");
           auto object = config_.root / object_path(content_id);
@@ -492,6 +534,34 @@ namespace registry
           return status(200, "already_exists_same_content");
         }
       }
+      const auto existing_versions = found == releases_.end() ? 0 : found->second.size();
+      if (existing_versions >= config_.maximum_versions_per_package)
+        return status(429, "package_version_quota_exceeded");
+      std::size_t package_count = 0;
+      std::uint64_t publisher_bytes = 0;
+      for (const auto &[existing_key, versions] : releases_)
+      {
+        if (existing_key.first != publisher) continue;
+        ++package_count;
+        for (const auto &release : versions)
+        {
+          std::error_code error;
+          const auto size = fs::file_size(config_.root / object_path(release.content_id), error);
+          if (error) return status(500, "registry_error");
+          if (publisher_bytes > config_.maximum_publisher_bytes ||
+              size > config_.maximum_publisher_bytes - publisher_bytes)
+            return status(429, "publisher_storage_quota_exceeded");
+          publisher_bytes += size;
+        }
+      }
+      if (found == releases_.end() && package_count >= config_.maximum_packages_per_publisher)
+        return status(429, "publisher_package_quota_exceeded");
+      if (publisher_bytes > config_.maximum_publisher_bytes ||
+          content.size() > config_.maximum_publisher_bytes - publisher_bytes)
+        return status(429, "publisher_storage_quota_exceeded");
+      if (!platform_->authorize_publication(authorization.substr(7), publisher,
+                                            package, version, content_id))
+        return status(401, "unauthorized");
       write_immutable(object_path(content_id), content);
       auto &releases = releases_[key];
       releases.push_back(Release{version, content_id, contract});
@@ -514,6 +584,7 @@ namespace registry
         database_->execute("INSERT OR IGNORE INTO release_catalog "
             "(publisher,package,version,content_id,published_at) VALUES (?,?,?,?,strftime('%s','now'))",
             {publisher, package, version, content_id});
+        reconcile_catalog();
       }
       catch (const std::exception &) { /* Signed publication is already committed; reconcile on restart. */ }
       return status(201, "accepted");
@@ -566,7 +637,7 @@ namespace registry
     if (!storage_healthy_) return status(500, "registry_error");
     auto path = config_.root / object_path(digest);
     if (!fs::is_regular_file(path)) return status(404, "not_found");
-    if (sha256_id(read_file(path)) != digest) return status(500, "registry_error");
+    if (sha256_file_id(path) != digest) return status(500, "registry_error");
     rix::Response response;
     return response.file(path.string(), "application/octet-stream");
   }
@@ -600,7 +671,16 @@ namespace registry
                       "/api/v1/authorizations/{code}/approve",
                       "/api/v1/authorizations/{code}/deny", "/api/v1/catalog",
                       "/api/v1/catalog/{publisher}/{package}",
+                      "/api/v1/catalog/publishers/{name}",
                       "/api/v1/catalog/{publisher}/{package}/versions/{version}"})
+      app.options(path, preflight);
+    app.options("/api/v1/stats", preflight);
+    app.options("/api/v1/sessions", preflight);
+    app.options("/api/v1/sessions/{id}", preflight);
+    for (auto path : {"/api/v1/admin/accounts", "/api/v1/admin/accounts/{id}/suspension",
+                      "/api/v1/admin/publishers/{name}/suspension", "/api/v1/admin/audit",
+                      "/api/v1/admin/packages",
+                      "/api/v1/admin/packages/{publisher}/{package}/visibility"})
       app.options(path, preflight);
     auto guarded_metadata = [this](const rix::Request &request)
     {
@@ -608,6 +688,17 @@ namespace registry
       catch (const std::exception &) { return status(500, "registry_error"); }
     };
     app.get("/health", [] { return rix::json("status", "ok"); });
+    app.get("/ready", [this]
+    {
+      try
+      {
+        std::lock_guard lock(mutex_);
+        if (!storage_healthy_ || database_->query("SELECT 1").empty())
+          return status(503, "not_ready");
+        return status(200, "ready");
+      }
+      catch (const std::exception &) { return status(503, "not_ready"); }
+    });
     app.stream_post("/packages", [this](rix::Request &request) { return publish(request); });
     app.get("/metadata/v1/registries/{registry}/head.toml",
       guarded_metadata);
@@ -622,6 +713,9 @@ namespace registry
         catch (const std::exception &) { return status(500, "registry_error"); }
       });
     app.get("/api/v1/catalog", [this](const rix::Request &request) { return catalog(request); });
+    app.get("/api/v1/stats", [this] { return statistics(); });
+    app.get("/api/v1/catalog/publishers/{name}",
+      [this](const rix::Request &request) { return catalog_publisher(request); });
     app.get("/api/v1/catalog/{publisher}/{package}",
       [this](const rix::Request &request) { return catalog_package(request); });
     app.get("/api/v1/catalog/{publisher}/{package}/versions/{version}",

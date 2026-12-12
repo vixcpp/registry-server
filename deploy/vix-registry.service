@@ -1,0 +1,29 @@
+[Unit]
+Description=Official Vix Registry API
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=vix-registry
+Group=vix-registry
+WorkingDirectory=/opt/vix-registry/current
+EnvironmentFile=/etc/vix-registry/environment
+ExecStart=/opt/vix-registry/current/registry_server /etc/vix-registry/registry.toml
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=45s
+UMask=0077
+LimitNOFILE=8192
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/vix-registry
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

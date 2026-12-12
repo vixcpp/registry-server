@@ -7,10 +7,14 @@ namespace registry
 {
   bool Platform::authorize_publication(std::string_view token,
       std::string_view publisher, std::string_view package,
-      std::string_view version, std::string_view content_id)
+      std::string_view version, std::string_view content_id, bool consume)
   {
     for (const auto &[name, configured] : config_.publisher_tokens)
-      if (name == publisher && detail::equal_secret(token, configured)) return true;
+      if (name == publisher && detail::equal_secret(token, configured))
+      {
+        auto state = database_.query("SELECT suspended FROM publishers WHERE name=?", {publisher});
+        return state.empty() || detail::integer(state[0][0]) == 0;
+      }
     if (token.size() > 128) return false;
     if (token.starts_with("vixr_"))
     {
@@ -24,8 +28,9 @@ namespace registry
           "AND a.suspended=0 AND p.suspended=0 AND m.role IN ('owner','maintainer')",
           {sha256_id(token), publisher, package, std::to_string(detail::now())});
       if (rows.empty()) return false;
-      tx.execute("UPDATE access_tokens SET last_used_at=? WHERE id=?",
-                 {std::to_string(detail::now()), detail::text(rows[0][0])});
+      if (consume)
+        tx.execute("UPDATE access_tokens SET last_used_at=? WHERE id=?",
+                   {std::to_string(detail::now()), detail::text(rows[0][0])});
       tx.commit();
       return true;
     }
@@ -33,13 +38,18 @@ namespace registry
     {
       auto tx = database_.transaction();
       auto rows = tx.query(
-          "SELECT id FROM authorizations WHERE grant_hash=? AND publisher=? AND package=? "
-          "AND version=? AND content_id=? AND state='approved' AND expires_at>?",
+          "SELECT z.id FROM authorizations z JOIN publishers p ON p.name=z.publisher "
+          "JOIN accounts a ON a.id=z.approved_by "
+          "JOIN memberships m ON m.publisher=p.name AND m.account_id=a.id "
+          "WHERE z.grant_hash=? AND z.publisher=? AND z.package=? "
+          "AND z.version=? AND z.content_id=? AND z.state='approved' AND z.expires_at>? "
+          "AND p.suspended=0 AND a.suspended=0 AND m.role IN ('owner','maintainer')",
           {sha256_id(token), publisher, package, version, content_id,
            std::to_string(detail::now())});
       if (rows.empty()) return false;
-      tx.execute("UPDATE authorizations SET state='consumed' WHERE id=? AND state='approved'",
-                 {detail::text(rows[0][0])});
+      if (consume)
+        tx.execute("UPDATE authorizations SET state='consumed' WHERE id=? AND state='approved'",
+                   {detail::text(rows[0][0])});
       tx.commit();
       return true;
     }

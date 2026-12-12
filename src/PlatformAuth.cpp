@@ -4,6 +4,7 @@
 #include "PlatformUtil.hpp"
 
 #include <limits>
+#include <algorithm>
 
 namespace registry
 {
@@ -12,7 +13,7 @@ namespace registry
     const auto secret = detail::cookie(request.header("Cookie"), "vix_registry_session");
     if (secret.size() != 64) return std::nullopt;
     auto rows = database_.query(
-        "SELECT a.id,a.github_id,a.login,a.display_name,a.avatar_url,s.csrf_token,a.administrator "
+        "SELECT a.id,a.github_id,a.login,a.display_name,a.avatar_url,s.csrf_token "
         "FROM sessions s JOIN accounts a ON a.id=s.account_id "
         "WHERE s.secret_hash=? AND s.expires_at>? AND s.revoked_at IS NULL AND a.suspended=0",
         {sha256_id(secret), std::to_string(detail::now())});
@@ -20,7 +21,8 @@ namespace registry
     const auto &row = rows.front();
     return Account{detail::integer(row[0]), static_cast<std::uint64_t>(detail::integer(row[1])),
                    detail::text(row[2]), detail::text(row[3]), detail::text(row[4]),
-                   detail::text(row[5]), detail::integer(row[6]) != 0};
+                   detail::text(row[5]),
+                   static_cast<std::uint64_t>(detail::integer(row[1])) == config_.administrator_github_id};
   }
 
   bool Platform::csrf_valid(const rix::Request &request, const Account &user) const
@@ -31,12 +33,21 @@ namespace registry
 
   void Platform::register_auth_routes(rix::App &app)
   {
-    app.get("/auth/github/start", [this]
+    app.get("/auth/github/start", [this](const rix::Request &request)
     {
       if (config_.github_client_id.empty()) return detail::error(503, "github_auth_unconfigured");
+      std::string return_path = "/dashboard";
+      if (auto code = request.query("authorization_code"); !code.empty())
+      {
+        if (code.size() != 11 || code[4] != '-' ||
+            !std::all_of(code.begin(), code.end(), [](char ch)
+              { return (ch >= 'A' && ch <= 'F') || (ch >= '0' && ch <= '9') || ch == '-'; }))
+          return detail::error(400, "invalid_authorization_code");
+        return_path = "/authorize?code=" + std::string(code);
+      }
       const auto state = detail::random_hex();
       database_.execute("INSERT INTO oauth_states(secret_hash,expires_at,return_path) VALUES(?,?,?)",
-                        {sha256_id(state), std::to_string(detail::now() + 600), "/dashboard"});
+                        {sha256_id(state), std::to_string(detail::now() + 600), return_path});
       auto url = config_.github_authorize_url + "?client_id=" +
           detail::form_encode(config_.github_client_id) + "&redirect_uri=" +
           detail::form_encode(config_.api_origin + "/auth/github/callback") +
@@ -58,9 +69,18 @@ namespace registry
           if (!((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') ||
                 (ch >= '0' && ch <= '9') || ch == '-' || ch == '_'))
             return detail::error(400, "invalid_oauth_code");
-        if (database_.execute("DELETE FROM oauth_states WHERE secret_hash=? AND expires_at>?",
-                              {sha256_id(state), std::to_string(detail::now())}) != 1)
-          return detail::error(400, "invalid_oauth_state");
+        std::string return_path;
+        {
+          auto tx = database_.transaction();
+          auto state_row = tx.query("SELECT return_path FROM oauth_states WHERE secret_hash=? AND expires_at>?",
+                                    {sha256_id(state), std::to_string(detail::now())});
+          if (state_row.empty()) return detail::error(400, "invalid_oauth_state");
+          return_path = detail::text(state_row[0][0]);
+          if (tx.execute("DELETE FROM oauth_states WHERE secret_hash=?",
+                         {sha256_id(state)}) != 1)
+            return detail::error(400, "invalid_oauth_state");
+          tx.commit();
+        }
         const auto form = "client_id=" + detail::form_encode(config_.github_client_id) +
             "&client_secret=" + detail::form_encode(config_.github_client_secret) +
             "&code=" + detail::form_encode(code) + "&redirect_uri=" +
@@ -115,7 +135,7 @@ namespace registry
                    {sha256_id(session), detail::text(found[0][0]), csrf,
                     std::to_string(detail::now() + 7 * 86400), std::to_string(detail::now())});
         tx.commit();
-        return detail::redirect(config_.public_origin + "/dashboard",
+        return detail::redirect(config_.public_origin + return_path,
                         detail::fixed_cookie("vix_registry_session", session, 7 * 86400));
       }
       catch (const std::exception &)
@@ -143,6 +163,44 @@ namespace registry
       rix::Response response;
       return response.no_content().header("Set-Cookie",
           detail::fixed_cookie("vix_registry_session", "", 0));
+    });
+    app.get("/api/v1/sessions", [this](const rix::Request &request)
+    {
+      auto user = account(request);
+      if (!user) return detail::error(401, "authentication_required");
+      auto secret = detail::cookie(request.header("Cookie"), "vix_registry_session");
+      auto current = sha256_id(secret);
+      auto rows = database_.query("SELECT secret_hash,created_at,expires_at FROM sessions "
+          "WHERE account_id=? AND revoked_at IS NULL AND expires_at>? "
+          "ORDER BY created_at DESC LIMIT 100",
+          {std::to_string(user->id), std::to_string(detail::now())});
+      auto sessions = rix::Json::array();
+      for (const auto &row : rows)
+      {
+        auto hash = detail::text(row[0]);
+        sessions.push_back(rix::json("id", hash.substr(7),
+            "created_at", detail::integer(row[1]),
+            "expires_at", detail::integer(row[2]), "current", hash == current));
+      }
+      rix::Response response;
+      return response.header("Cache-Control", "no-store").json(rix::json("sessions", sessions));
+    });
+    app.del("/api/v1/sessions/{id}", [this](const rix::Request &request)
+    {
+      auto user = account(request);
+      if (!user) return detail::error(401, "authentication_required");
+      if (!csrf_valid(request, *user)) return detail::error(403, "csrf_rejected");
+      auto id = request.param("id");
+      if (id.size() != 64 || !std::all_of(id.begin(), id.end(), [](char ch)
+            { return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'); }))
+        return detail::error(404, "session_not_found");
+      if (database_.execute("UPDATE sessions SET revoked_at=? WHERE secret_hash=? "
+          "AND account_id=? AND revoked_at IS NULL",
+          {std::to_string(detail::now()), "sha256:" + std::string(id),
+           std::to_string(user->id)}) != 1)
+        return detail::error(404, "session_not_found");
+      rix::Response response;
+      return response.no_content();
     });
   }
 }

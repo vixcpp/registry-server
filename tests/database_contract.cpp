@@ -16,7 +16,7 @@ int main()
   {
     {
       registry::Database database{path};
-    assert(*database.query("PRAGMA user_version")[0][0] == "2");
+      assert(*database.query("PRAGMA user_version")[0][0] == "4");
       {
         auto tx = database.transaction();
         tx.execute("INSERT INTO accounts(github_id,login,created_at,updated_at) "
@@ -37,6 +37,15 @@ int main()
       registry::Database reopened{path};
       const auto rows = reopened.query("SELECT login FROM accounts WHERE github_id=?", {"42"});
       assert(rows.size() == 1 && rows[0][0] == "updated");
+      // Simulate the previous durable schema and verify the additive migration.
+      reopened.execute("DROP TABLE package_visibility");
+      reopened.execute("PRAGMA user_version=3");
+    }
+    {
+      registry::Database migrated{path};
+      assert(*migrated.query("PRAGMA user_version")[0][0] == "4");
+      assert(migrated.query("SELECT login FROM accounts WHERE github_id=?", {"42"})[0][0] == "updated");
+      assert(migrated.query("SELECT * FROM package_visibility").empty());
     }
     fs::remove_all(root);
   }

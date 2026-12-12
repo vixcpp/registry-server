@@ -27,6 +27,13 @@ namespace registry
     std::map<std::string, std::string> publisher_tokens;
     std::uint16_t port{8443};
     std::size_t maximum_publication_bytes{8 * 1024 * 1024};
+    std::size_t maximum_packages_per_publisher{1000};
+    std::size_t maximum_versions_per_package{1000};
+    std::uint64_t maximum_publisher_bytes{2ULL * 1024 * 1024 * 1024};
+    std::size_t max_active_connections{32};
+    std::size_t handler_workers{4};
+    std::size_t pending_handlers{8};
+    std::uint32_t operation_timeout_ms{30000};
     std::string public_origin{"https://registry.vixcpp.com"};
     std::string api_origin;
     std::string github_client_id;
@@ -59,6 +66,8 @@ namespace registry
     rix::Response object(const rix::Request &request);
     rix::Response catalog(const rix::Request &request);
     rix::Response catalog_package(const rix::Request &request);
+    rix::Response catalog_publisher(const rix::Request &request);
+    rix::Response statistics();
     rix::Response catalog_version(const rix::Request &request);
     rix::Response attributed_object(const rix::Request &request);
     void reconcile_catalog();

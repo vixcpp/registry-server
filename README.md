@@ -1,122 +1,60 @@
 # Official Vix Registry
 
-The Registry is an independent C++20 application built with Rix and the native
-Vix Toolchain. This initial service implements the Vix Registry client's
-protocol-v1 publication, signed metadata and immutable package-object
-contracts for a single local authority. It is functionally validated on the
-installed Linux Vix `3.0.0-dev.75ce7571` baseline. It has not been deployed
-or qualified as a public service.
+The Registry is a C++20 application built with Rix and the native Vix Toolchain. It serves signed, immutable protocol-v1 package metadata and content, plus a GitHub-authenticated publisher platform and a public catalog. It is locally functional and has **not** been deployed or live production-qualified.
 
-## Build
+## Build and local validation
 
-The native manifest has one Git requirement on Rix commit `c34c1d0`, one
-`rix` package export, and a locked content digest. No Rix source or submodule
-is copied into this project. The manifest records the canonical Rix Git URL.
-That commit is currently local and deliberately has not been pushed. Until
-it is available at that URL, a developer can use a local Git mirror rewrite
-in their own Git configuration; the integration test accepts
-`RIX_GIT_MIRROR` for exactly that purpose. The committed manifest and lockfile
-contain no local dependency path.
+The native manifest pins the unified Rix Git package at commit `7f94853a84ae60151479550c4f802bf79ebd9295`. This commit is currently local; the canonical Git revision must become accessible before a clean public build. No Rix source, submodule, CMake project or Ninja workflow is embedded here.
 
 ```sh
+vix install
 vix build registry_server -r
+vix test
+RIX_GIT_MIRROR=/path/to/rix-git-mirror /usr/bin/python3.12 tests/registry_e2e.py
+/usr/bin/python3.12 tests/platform_auth_e2e.py
 ```
 
-This Engine-native build invokes neither CMake nor Ninja. The executable
-links Vix-managed OpenSSL for HTTPS and Ed25519/SHA-256 operations. For
-independent execution, copy the executable and its sibling `.vix-runtime`
-directory together. The integration workflow does so and runs the service
-without Vix or compiler executables on `PATH`.
+The integration fixture builds and runs outside the Vix Toolchain with the executable's sibling `.vix-runtime` directory, a local HTTPS certificate, generated Ed25519 key and isolated data. Its Git rewrite is private to the fixture; the committed manifest and lock contain only the canonical Rix URL and content digest. `tests/platform_auth_e2e.py` uses a local GitHub HTTPS fixture. Set `VIX_CLI_UNDER_TEST` to a candidate CLI to include browser-assisted publication and attributed acquisition; no production GitHub credentials are required for fixture tests.
 
-## Local configuration
+## Data and authority
 
-Create a private Ed25519 key pair with the built executable:
+The private data root contains canonical P10O objects under `objects/sha256`, immutable signed metadata snapshots under `metadata/v1`, a mutable signed `head.toml` and `platform.sqlite`. The signed head is committed last. It remains the sole version authority. SQLite stores accounts, sessions, publisher roles, invitations, scoped access tokens, temporary browser grants, catalog timestamps and download aggregates. Startup verifies signed metadata and content, then reconciles catalog rows. A SQLite catalog failure after a signed publication cannot retroactively roll the signed head back.
 
-```sh
-vix run registry_server -r -- --generate-key authority.key authority.pub
-```
+A publication verifies the package identity, embedded `vix.package.toml` semantics, P10O framing and SHA-256 digest. It writes private temporary files, syncs immutable objects and metadata, and atomically replaces the signed head last. Existing versions cannot be replaced. One writer process per data root is supported. `libsqlite3.so.0` is an OS runtime requirement; TLS and cryptography use the managed Vix SDK deployment libraries.
 
-The private file is 32 raw bytes with mode `0600`; the public file is 32 raw
-bytes. Generate a TLS certificate and private key that identify `localhost`,
-then put their paths in a local configuration file. `registry.example.toml`
-shows the required fields. Export the publisher token environment variable
-named there before starting the service. Keep the signing key, TLS private
-key, publisher token and data root outside the repository and inaccessible to
-other local users. The service rejects group- or world-accessible private
-keys and sets the data root to mode `0700`.
+## Public package protocol
 
-```sh
-VIX_REGISTRY_ACME_TOKEN='a-long-random-token' \
-  vix run registry_server -r -- /path/to/registry.toml
-```
-
-The server binds `127.0.0.1` and serves HTTPS on the configured port. It
-accepts SIGINT/SIGTERM for cooperative shutdown. It has one process-local
-writer; do not start two instances against the same data root. Its file tree
-is trusted storage and must not be writable by untrusted users. Use a
-trusted HTTPS certificate and configure each Vix client with the matching
-Ed25519 public key; the client verifies the signature, metadata digests and
-downloaded object digest. Credentials and private keys are never returned by
-HTTP endpoints.
-
-## Protocol-v1 endpoints
-
-| Method | Path | Result |
+| Method | Path | Purpose |
 | --- | --- | --- |
-| GET | `/health` | `{"status":"ok"}` |
-| POST | `/packages` | Bearer-authenticated `vix-package-publication-v1` JSON; `accepted`, `already_exists_same_content`, `unauthorized`, `version_conflict`, `content_mismatch`, `invalid_package` or `registry_error` status |
-| GET | `/metadata/v1/registries/{id}/head.toml` | Signed Ed25519 head |
-| GET | `/metadata/v1/registries/{id}/snapshots/{sequence}/sha256/{digest}/snapshot.toml` | Immutable snapshot manifest |
-| GET | `/metadata/v1/registries/{id}/snapshots/{sequence}/sha256/{digest}/publishers/{publisher}/packages/{name}.toml` | Immutable package release observation |
-| GET | `/objects/sha256/{first-two-hex}/{remaining-hex}` | Immutable canonical P10O package object, streamed as binary |
+| GET | `/health`, `/ready` | Liveness and storage readiness |
+| POST | `/packages` | Bounded bearer-authenticated protocol-v1 publication |
+| GET | `/metadata/v1/registries/{id}/head.toml` | Signed authority head |
+| GET | `/metadata/v1/registries/{id}/snapshots/{sequence}/sha256/{digest}/snapshot.toml` | Immutable snapshot |
+| GET | `/metadata/v1/registries/{id}/snapshots/{sequence}/sha256/{digest}/publishers/{publisher}/packages/{name}.toml` | Immutable release observation |
+| GET | `/objects/sha256/{prefix}/{digest}` | Protocol-v1 content address, retained for compatibility |
+| GET | `/api/v1/catalog` | Search, sort and paginate public packages |
+| GET | `/api/v1/catalog/publishers/{name}` | Public publisher profile and totals |
+| GET | `/api/v1/catalog/{publisher}/{package}` | Package details, versions, README, dependencies and history |
+| GET | `/api/v1/catalog/{publisher}/{package}/versions/{version}` | Version details |
+| GET | `/api/v1/catalog/{publisher}/{package}/versions/{version}/download` | Attributed, verified artifact download |
+| GET | `/api/v1/stats` | Registry-wide package, version, publisher and download totals |
 
-`POST /packages` uses Rix's bounded streaming request route. The existing
-client sends base64 P10O content inside JSON, so publication still requires a
-bounded in-memory JSON document and decoded object; the default total request
-ceiling is 8 MiB, configurable up to 32 MiB. Downloads use Rix's file
-response and bounded chunks. This protocol has no separate binary upload
-endpoint. A token is associated with one publisher; a mismatched body
-publisher is rejected. Malformed identities, versions, contracts, framing,
-base64 or canonical content cannot update the signed head.
+`GET /api/v1/catalog` accepts `q`, `publisher`, `page` and `sort=popular|recent|updated`. Page size is 20. Description is a bounded excerpt of a verified README when present; full README and license text are bounded to 64 KiB and 32 KiB. The current package contract has no source URL or SPDX license field, so those values are unavailable rather than inferred. Legacy releases without publication timestamps show an unknown date. Catalog visibility moderation never edits signed metadata.
 
-## Persistence and publication order
+A completed download is counted only after the attributed response finishes. Legacy digest requests, failed or incomplete transfers, metadata requests and local cache reuse do not count. Counts are per package and version, not unique users. A completed response proves transport completion, not later application consumption. Daily totals are durable in SQLite. Content shared by multiple references is attributed to the selected package-version route only.
 
-The data root holds content-addressed objects under `objects/sha256`,
-immutable metadata snapshots under `metadata/v1`, and one mutable signed
-`head.toml`. A publication checks the package contract, canonical P10O
-framing and SHA-256 digest before storage. Under one process mutex it writes
-the object and immutable metadata with private temporary files, syncs them,
-then atomically replaces the signed head last. A failed publication may leave
-an unreachable immutable object, but cannot announce its version. Existing
-versions are immutable; identical publications are idempotent. Startup reads
-the signed head and reconstructs releases only after checking snapshot,
-observation and object digests. Corrupt published objects are rejected when
-requested and cannot be included in a new head.
-If a storage error occurs near head replacement, the process reloads the
-visible signed state before permitting another publication. If that reload
-fails, it refuses further package reads and writes with a structured Registry
-error.
+## Authentication and publisher APIs
 
-This filesystem design needs no database, queue or external metadata server.
-It assumes one writer, a local filesystem with working atomic rename/link and
-`fsync`, secure backups of the signing key, and an operator-controlled data
-root. Key rotation, multi-writer replication, garbage collection, publisher
-enrolment, token revocation and public deployment operations remain future
-work. The service does not yet provide metrics or rate limiting beyond Rix's
-bounded admission, handler capacity and request deadline.
+GitHub is the only identity provider. `GET /auth/github/start` and `/auth/github/callback` implement OAuth state and immutable numeric GitHub ID login. `GET /api/v1/me` returns account and CSRF metadata; `POST /api/v1/logout`, `GET /api/v1/sessions` and `DELETE /api/v1/sessions/{id}` manage sessions. Session and OAuth cookies are Secure, HttpOnly, host-only and SameSite=Lax. Browser mutations require the configured exact Origin and a CSRF header. GitHub credentials and access tokens never reach frontend JavaScript.
 
-## Reproduce the ecosystem workflow
+`/api/v1/publishers`, `/api/v1/publishers/{name}`, `/api/v1/publishers/{name}/members`, `/api/v1/publishers/{name}/invitations` and `/api/v1/invitations` cover publisher creation, profile, invitation and membership. Owners manage profiles and membership; maintainers publish and create scoped tokens; members may inspect membership. Last-owner removal is rejected. Reserved official names require the explicitly configured administrator GitHub ID. A GitHub username alone does not grant an existing publisher.
 
-```sh
-RIX_GIT_MIRROR=/path/to/local/rix/git/repository \
-  python3 tests/registry_e2e.py
-```
+`GET/POST /api/v1/tokens` and `DELETE /api/v1/tokens/{id}` manage expiring, scoped publication tokens. Raw values are shown once; only verification hashes are stored. `POST /api/v1/authorizations`, `POST /api/v1/authorizations/poll`, and `/api/v1/authorizations/{code}` approval/denial endpoints implement a ten-minute browser-assisted CLI grant. The user code is separate from the secret poll credential. A grant is bound to Registry, publisher, package, version and digest and can be consumed once.
 
-The test creates an isolated TLS authority and publisher, builds with CMake
-and Ninja replaced by failing commands, then uses the installed `vix` CLI to
-publish two versions and a package with a transitive Registry dependency,
-select a compatible version, verify signed metadata, download content, build
-and run native consumers, reuse the packages offline,
-and restart from persisted state. It also checks unauthorized and malformed
-publications, immutable-version conflict, corrupt-object rejection and bad
-metadata-signature rejection. No public Registry or release is published.
+Administrative endpoints under `/api/v1/admin` require the configured administrator identity. They provide account suspension with session/token revocation, publisher suspension, discovery visibility controls and recent audit records. Hiding a package removes it from public catalog pages while preserving immutable signed metadata and digest addresses for existing lockfiles. It is **not** protocol-level revocation. The service has no silent content replacement or signed tombstone mechanism.
+
+## Operating boundaries
+
+The initial service uses a single writer, SQLite WAL, a private local filesystem and bounded Rix server resources. Default publication JSON is at most 8 MiB (configurable up to 32 MiB), with publisher package, version and logical byte quotas. Download endpoints hash objects incrementally before streaming them; startup reconciliation still reads one bounded publication object at a time to extract metadata. OAuth and CLI authorization have local fixture validation only. The short-code throttle is process-local; distributed abuse control, multi-writer replication and key rotation are not implemented. The first release does not collect client IP addresses for download statistics.
+
+See [deployment preparation](deploy/README.md), the [configuration template](deploy/registry.production.toml.example) and the [engineering work record](docs/engineering/platform-work.md) for exact remaining steps and qualification boundaries.

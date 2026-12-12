@@ -87,6 +87,28 @@ namespace registry
           "description", detail::text(rows[0][1]),
           "created_at", detail::integer(rows[0][2])));
     });
+    app.put("/api/v1/publishers/{name}", [this](const rix::Request &request)
+    {
+      auto user = account(request);
+      if (!user) return detail::error(401, "authentication_required");
+      if (!csrf_valid(request, *user)) return detail::error(403, "csrf_rejected");
+      const auto name = request.param("name");
+      if (role(user->id, name) != "owner") return detail::error(403, "publisher_permission_denied");
+      auto body = request.json_body();
+      if (!body || !body->is_object() || !body->contains("description") ||
+          !(*body)["description"].is_string()) return detail::error(400, "invalid_publisher_profile");
+      auto description = (*body)["description"].get<std::string>();
+      if (description.size() > 2000 || description.find('\0') != description.npos)
+        return detail::error(422, "invalid_publisher_profile");
+      auto tx = database_.transaction();
+      tx.execute("UPDATE publishers SET description=? WHERE name=?", {description, name});
+      tx.execute("INSERT INTO audit_events(at,actor_id,action,subject) VALUES(?,?,?,?)",
+                 {std::to_string(detail::now()), std::to_string(user->id),
+                  "publisher.profile", name});
+      tx.commit();
+      rix::Response response;
+      return response.json(rix::json("name", name, "description", description));
+    });
 
     app.get("/api/v1/publishers/{name}/members", [this](const rix::Request &request)
     {

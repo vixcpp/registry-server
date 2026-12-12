@@ -3,11 +3,13 @@
 #include <rix/Json.hpp>
 #include <toml.hpp>
 #include <openssl/sha.h>
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <cctype>
+#include <fstream>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -229,6 +231,40 @@ namespace registry
       throw std::runtime_error("SHA-256 failed");
     return "sha256:" + hex({reinterpret_cast<const char *>(digest.data()), digest.size()});
   }
+  std::string sha256_file_id(const std::filesystem::path &path)
+  {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot read Registry object");
+    auto *context = EVP_MD_CTX_new();
+    if (!context) throw std::runtime_error("cannot create Registry hash context");
+    try
+    {
+      if (EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1)
+        throw std::runtime_error("cannot initialize Registry hash");
+      std::array<char, 65536> buffer{};
+      while (input)
+      {
+        input.read(buffer.data(), buffer.size());
+        auto count = input.gcount();
+        if (count > 0 && EVP_DigestUpdate(context, buffer.data(),
+                                          static_cast<std::size_t>(count)) != 1)
+          throw std::runtime_error("cannot hash Registry object");
+      }
+      if (input.bad()) throw std::runtime_error("cannot read Registry object");
+      std::array<unsigned char, EVP_MAX_MD_SIZE> digest{};
+      unsigned int length{};
+      if (EVP_DigestFinal_ex(context, digest.data(), &length) != 1 ||
+          length != SHA256_DIGEST_LENGTH)
+        throw std::runtime_error("cannot finish Registry hash");
+      EVP_MD_CTX_free(context);
+      return "sha256:" + hex({reinterpret_cast<const char *>(digest.data()), length});
+    }
+    catch (...)
+    {
+      EVP_MD_CTX_free(context);
+      throw;
+    }
+  }
   std::string hex(std::string_view bytes)
   {
     static constexpr char digits[] = "0123456789abcdef";
@@ -335,6 +371,35 @@ namespace registry
       return true;
     }
     catch (const std::exception &) { return false; }
+  }
+  std::optional<std::string> package_file_content(std::string_view bytes,
+      std::string_view wanted, std::size_t maximum_bytes)
+  {
+    if (!valid_package_object(bytes)) return std::nullopt;
+    Cursor cursor{bytes};
+    cursor.literal("VIX-PACKAGE-CONTENT-v1\nentry-count=");
+    const auto count = cursor.line_number();
+    for (std::uint64_t i = 0; i < count; ++i)
+    {
+      cursor.literal("entry\npath=");
+      const auto path = cursor.sized(); cursor.literal("\n");
+      if (cursor.starts("type=4:file\n"))
+      {
+        cursor.literal("type=4:file\nexecutable=1:");
+        if (cursor.starts("0\n")) cursor.literal("0\n");
+        else cursor.literal("1\n");
+        cursor.literal("content=");
+        const auto content = cursor.sized(); cursor.literal("\n");
+        if (path == wanted && content.size() <= maximum_bytes && valid_utf8(content))
+          return std::string(content);
+      }
+      else
+      {
+        cursor.literal("type=7:symlink\ntarget=");
+        (void)cursor.sized(); cursor.literal("\n");
+      }
+    }
+    return std::nullopt;
   }
   std::string contract_semantics(std::string_view contract)
   {

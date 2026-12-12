@@ -1,0 +1,28 @@
+# Copy to /etc/vix-registry/registry.toml and replace the placeholders.
+format = 1
+registry-id = "vix"
+authority-id = "vix-authority"
+key-id = "replace-with-production-key-id"
+port = 8443
+data-root = "/var/lib/vix-registry"
+signing-key-file = "/etc/vix-registry/signing.raw"
+tls-certificate-file = "/etc/vix-registry/backend.pem"
+tls-private-key-file = "/etc/vix-registry/backend.key"
+maximum-publication-bytes = 8388608
+maximum-packages-per-publisher = 1000
+maximum-versions-per-package = 1000
+maximum-publisher-bytes = 2147483648
+
+[server]
+max-active-connections = 32
+handler-workers = 4
+pending-handlers = 8
+operation-timeout-ms = 30000
+
+[web]
+public-origin = "https://registry.vixcpp.com"
+api-origin = "https://api.registry.vixcpp.com"
+development = false
+administrator-github-id = 0 # Replace with the owner's immutable numeric GitHub ID.
+github-client-id-env = "VIX_REGISTRY_GITHUB_CLIENT_ID"
+github-client-secret-env = "VIX_REGISTRY_GITHUB_CLIENT_SECRET"

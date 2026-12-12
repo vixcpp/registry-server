@@ -64,8 +64,9 @@ namespace registry
       const auto version = database.query("PRAGMA user_version");
       if (version.size() != 1 || version[0].size() != 1 || !version[0][0])
         throw std::runtime_error("SQLite schema version is unavailable");
-      if (*version[0][0] == "2") return;
-      if (*version[0][0] != "0" && *version[0][0] != "1")
+      if (*version[0][0] == "4") return;
+      if (*version[0][0] != "0" && *version[0][0] != "1" &&
+          *version[0][0] != "2" && *version[0][0] != "3")
         throw std::runtime_error("unsupported Registry database schema version");
       auto tx = database.transaction();
       if (*version[0][0] == "0")
@@ -111,11 +112,24 @@ namespace registry
       tx.execute("CREATE TABLE audit_events (id INTEGER PRIMARY KEY, at INTEGER NOT NULL, "
                  "actor_id INTEGER, action TEXT NOT NULL, subject TEXT NOT NULL)");
       }
-      tx.execute("CREATE TABLE release_catalog (publisher TEXT NOT NULL, package TEXT NOT NULL, "
-                 "version TEXT NOT NULL, content_id TEXT NOT NULL, published_at INTEGER, "
-                 "PRIMARY KEY(publisher,package,version))");
-      tx.execute("CREATE INDEX release_catalog_recent ON release_catalog(published_at)");
-      tx.execute("PRAGMA user_version=2");
+      if (*version[0][0] == "0" || *version[0][0] == "1")
+      {
+        tx.execute("CREATE TABLE release_catalog (publisher TEXT NOT NULL, package TEXT NOT NULL, "
+                   "version TEXT NOT NULL, content_id TEXT NOT NULL, published_at INTEGER, "
+                   "PRIMARY KEY(publisher,package,version))");
+        tx.execute("CREATE INDEX release_catalog_recent ON release_catalog(published_at)");
+      }
+      if (*version[0][0] != "3")
+      {
+        tx.execute("ALTER TABLE release_catalog ADD COLUMN description TEXT");
+        tx.execute("ALTER TABLE release_catalog ADD COLUMN readme TEXT");
+        tx.execute("ALTER TABLE release_catalog ADD COLUMN license_text TEXT");
+      }
+      tx.execute("CREATE TABLE package_visibility (publisher TEXT NOT NULL, package TEXT NOT NULL, "
+                 "hidden INTEGER NOT NULL CHECK(hidden IN (0,1)), reason TEXT NOT NULL, "
+                 "updated_at INTEGER NOT NULL, updated_by INTEGER NOT NULL REFERENCES accounts(id), "
+                 "PRIMARY KEY(publisher,package))");
+      tx.execute("PRAGMA user_version=4");
       tx.commit();
     }
   }

@@ -24,6 +24,8 @@ if not MIRROR:
 
 
 def run(args, cwd, env, success=True, timeout=90):
+    if args and args[0] == "vix" and len(args) > 1 and args[1] in ("add", "publish", "install") and os.environ.get("VIX_CLI_UNDER_TEST"):
+        args = [os.environ["VIX_CLI_UNDER_TEST"], *args[1:]]
     result = subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout)
     if success != (result.returncode == 0):
         raise AssertionError(f"{args} returned {result.returncode}\n{result.stdout}\n{result.stderr}")
@@ -134,6 +136,8 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
             'format = 1\n[project]\nname = "answer"\n[[targets]]\nname = "answer_core"\n'
             'kind = "static"\nsources = ["src/answer.cpp"]\n[targets.includes]\npublic = ["include"]\n')
         (publisher / "include/answer.hpp").write_text("#pragma once\nint answer();\n")
+        (publisher / "README.md").write_text("# Answer\n\nA tiny library that returns the answer.\n")
+        (publisher / "LICENSE").write_text("Test license text.\n")
         source = publisher / "src/answer.cpp"
         source.write_text('#include "answer.hpp"\nint answer() { return 42; }\n')
         invalid = json.dumps({"protocol": "vix-package-publication-v1", "registry": "vix",
@@ -165,6 +169,8 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         assert details_status == 200
         details = json.loads(details_body)
         assert details["latest_version"] == "1.0.0" and details["downloads"] == 0
+        assert details["description"] == "A tiny library that returns the answer."
+        assert details["readme"].startswith("# Answer") and details["license_text"] == "Test license text.\n"
         version_status, version_body = request(endpoint + "/api/v1/catalog/acme/answer/versions/1.0.0", cert)
         assert version_status == 200 and json.loads(version_body)["version"] == "1.0.0"
         download_status, download_body = request(
@@ -195,10 +201,21 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         objects = list((data_root / "objects/sha256").glob("*/*"))
         assert len(objects) == 1
         saved = objects[0].read_bytes()
+        inconsistent = json.dumps({"protocol": "vix-package-publication-v1", "registry": "vix",
+                                   "publisher": "acme", "package": "answer", "version": "9.0.0",
+                                   "contract_toml": (publisher / "vix.package.toml").read_text().replace(
+                                       'version = "1.0.0"', 'version = "9.0.0"'),
+                                   "content_id": "sha256:" + hashlib.sha256(saved).hexdigest(),
+                                   "content_p10o_base64": base64.b64encode(saved).decode()}).encode()
+        mismatch = request(endpoint + "/packages", cert, "POST", inconsistent,
+                           {"Authorization": "Bearer publisher-token", "Content-Type": "application/json"})
+        assert mismatch[0] == 422 and json.loads(mismatch[1])["status"] == "invalid_package"
         objects[0].write_bytes(saved[:-1] + bytes([saved[-1] ^ 1]))
         run(["vix", "install"], consumer, env, success=False)
         objects[0].write_bytes(saved)
         run(["vix", "install"], consumer, env)
+        counted = json.loads(request(endpoint + "/api/v1/catalog/acme/answer", cert)[1])
+        assert counted["downloads"] == 2, counted
         run(["vix", "build", "app"], consumer, env)
         run(["vix", "run", "app"], consumer, env)
         run(["vix", "install", "--offline"], consumer, env)

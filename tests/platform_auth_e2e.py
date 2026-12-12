@@ -5,6 +5,8 @@ import json
 import os
 from pathlib import Path
 import signal
+import queue
+import sqlite3
 import socket
 import ssl
 import subprocess
@@ -159,7 +161,72 @@ def run(exe, temp):
                           json.dumps({"name": "example", "kind": "personal"}).encode())
         assert created[0] == 201, created
         assert json.loads(created[2])["role"] == "owner"
+        login_start = request(opener, origin + "/auth/github/start?authorization_code=ABCD-123456")
+        assert login_start[0] == 302
+        login_cookie = login_start[1]["Set-Cookie"].split(";", 1)[0]
+        login_state = urllib.parse.parse_qs(
+            urllib.parse.urlparse(login_start[1]["Location"]).query)["state"][0]
+        login_callback = request(opener, origin +
+            f"/auth/github/callback?state={login_state}&code=fixture-code", {"Cookie": login_cookie})
+        assert login_callback[0] == 302
+        assert login_callback[1]["Location"] == origin + "/authorize?code=ABCD-123456"
+        sessions = request(opener, origin + "/api/v1/sessions", headers)
+        assert sessions[0] == 200 and len(json.loads(sessions[2])["sessions"]) == 2
+        preflight = request(opener, origin + "/api/v1/tokens",
+            {"Origin": origin, "Access-Control-Request-Method": "POST"}, "OPTIONS")
+        assert preflight[0] == 204 and preflight[1]["Access-Control-Allow-Origin"] == origin
+        assert request(opener, origin + "/api/v1/tokens",
+            {"Origin": "https://untrusted.example", "Access-Control-Request-Method": "POST"}, "OPTIONS")[0] == 403
         assert request(opener, origin + "/api/v1/publishers", headers)[0] == 200
+        cli = os.environ.get("VIX_CLI_UNDER_TEST")
+        if cli:
+            package_root = temp / "interactive-package"
+            (package_root / "include").mkdir(parents=True)
+            (package_root / "src").mkdir()
+            (package_root / "vix.package.toml").write_text(
+                'format = 1\n[package]\nsource = "registry"\nregistry = "vix"\n'
+                'publisher = "example"\nname = "sample"\nversion = "1.0.0"\n'
+                '[integration]\ntype = "native-vix"\ninclude-roots = ["include"]\n'
+                '[[exports]]\nname = "core"\nproject-target = "sample_core"\n')
+            (package_root / "vix.toml").write_text(
+                'format = 1\n[project]\nname = "sample"\n[[targets]]\n'
+                'name = "sample_core"\nkind = "static"\nsources = ["src/sample.cpp"]\n'
+                '[targets.includes]\npublic = ["include"]\n')
+            (package_root / "include/sample.hpp").write_text('#pragma once\nint sample();\n')
+            (package_root / "src/sample.cpp").write_text('#include "sample.hpp"\nint sample() { return 1; }\n')
+            publish_config = temp / "publishing.toml"
+            publish_config.write_text(f'format = 1\n[registries.vix]\nendpoint = "{origin}"\n')
+            cli_env = dict(env, VIX_PUBLISH_CONFIG=str(publish_config), SSL_CERT_FILE=str(cert))
+            cli_env.pop("CI", None)
+            cli_process = subprocess.Popen([cli, "publish"], cwd=package_root, env=cli_env,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                           text=True, bufsize=1)
+            output = []
+            codes = queue.Queue()
+            def read_cli():
+                for line in cli_process.stdout:
+                    output.append(line)
+                    if line.startswith("Code: "):
+                        codes.put(line.removeprefix("Code: ").strip())
+            reader = threading.Thread(target=read_cli, daemon=True)
+            reader.start()
+            code_line = codes.get(timeout=15)
+            decision = request(opener, origin + f"/api/v1/authorizations/{code_line}/approve",
+                               headers, "POST")
+            assert decision[0] == 200, decision
+            assert cli_process.wait(timeout=15) == 0, cli_process.stderr.read()
+            reader.join(timeout=2)
+            assert "Published example/sample@1.0.0" in "".join(output), (output, cli_process.stderr.read())
+            assert request(opener, origin + "/api/v1/catalog/example/sample")[0] == 200
+            hidden = request(opener, origin + "/api/v1/admin/packages/example/sample/visibility",
+                             headers, "PUT", b'{"hidden":true,"reason":"fixture moderation"}')
+            assert hidden[0] == 200 and request(
+                opener, origin + "/api/v1/catalog/example/sample")[0] == 404
+            assert request(opener, origin + "/metadata/v1/registries/vix/head.toml")[0] == 200
+            restored = request(opener, origin + "/api/v1/admin/packages/example/sample/visibility",
+                               headers, "PUT", b'{"hidden":false,"reason":""}')
+            assert restored[0] == 200 and request(
+                opener, origin + "/api/v1/catalog/example/sample")[0] == 200
         issued = request(opener, origin + "/api/v1/tokens", headers, "POST",
                          json.dumps({"name": "CI", "publisher": "example",
                                      "package": "sample", "expires_in_days": 7}).encode())
@@ -187,12 +254,41 @@ def run(exe, temp):
         assert poll[0] == 200 and json.loads(poll[2])["publication_token"].startswith("vixp_")
         assert request(opener, origin + f"/api/v1/authorizations/{code}/approve",
                        headers, "POST")[0] == 409
+        denied_request = request(opener, origin + "/api/v1/authorizations",
+            {"Content-Type": "application/json"}, "POST",
+            json.dumps({"registry": "vix", "publisher": "example", "package": "sample",
+                        "version": "1.0.1", "content_id": "sha256:" + "1" * 64}).encode())
+        assert denied_request[0] == 201
+        denied_auth = json.loads(denied_request[2])
+        assert request(opener, origin + "/api/v1/authorizations/" + denied_auth["code"] +
+                       "/deny", headers, "POST")[0] == 200
+        denied_poll = request(opener, origin + "/api/v1/authorizations/poll",
+            {"Content-Type": "application/json"}, "POST",
+            json.dumps({"poll_token": denied_auth["poll_token"]}).encode())
+        assert denied_poll[0] == 200 and json.loads(denied_poll[2]) == {"status": "denied"}
+        assert request(opener, origin + "/api/v1/authorizations/" + denied_auth["code"] +
+                       "/approve", headers, "POST")[0] == 409
+        expired_request = request(opener, origin + "/api/v1/authorizations",
+            {"Content-Type": "application/json"}, "POST",
+            json.dumps({"registry": "vix", "publisher": "example", "package": "sample",
+                        "version": "1.0.2", "content_id": "sha256:" + "2" * 64}).encode())
+        assert expired_request[0] == 201
+        expired_auth = json.loads(expired_request[2])
+        with sqlite3.connect(temp / "data/platform.sqlite") as database:
+            database.execute("UPDATE authorizations SET expires_at=1 WHERE version='1.0.2'")
+        expired_poll = request(opener, origin + "/api/v1/authorizations/poll",
+            {"Content-Type": "application/json"}, "POST",
+            json.dumps({"poll_token": expired_auth["poll_token"]}).encode())
+        assert expired_poll[0] == 410
+        assert request(opener, origin + "/api/v1/authorizations/" + expired_auth["code"],
+                       headers)[0] == 404
         revoked = request(opener, origin + "/api/v1/tokens/" + token["id"], headers, "DELETE")
         assert revoked[0] == 204
         assert json.loads(request(opener, origin + "/api/v1/tokens", headers)[2])["tokens"][0]["revoked"]
+        calls_before_replay = len(OAuthFixture.calls)
         replay = request(opener, origin + f"/auth/github/callback?state={state}&code=fixture-code",
                          {"Cookie": oauth_cookie})
-        assert replay[0] == 400 and len(OAuthFixture.calls) == 2
+        assert replay[0] == 400 and len(OAuthFixture.calls) == calls_before_replay
         organization = request(opener, origin + "/api/v1/publishers", headers, "POST",
                                json.dumps({"name": "acme", "kind": "organization"}).encode())
         assert organization[0] == 201, organization
@@ -239,6 +335,21 @@ def run(exe, temp):
         assert request(opener, origin +
             f"/api/v1/publishers/acme/members/{member_profile['id']}", headers, "PUT",
             json.dumps({"role": "member"}).encode())[0] == 403
+        admin_list = request(opener, origin + "/api/v1/admin/accounts", headers)
+        assert admin_list[0] == 200 and len(json.loads(admin_list[2])["accounts"]) == 2
+        assert request(opener, origin + "/api/v1/admin/accounts", member_headers)[0] == 403
+        suspend = request(opener, origin + "/api/v1/admin/accounts/" + str(member_profile["id"]) +
+                          "/suspension", headers, "PUT", b'{"suspended":true}')
+        assert suspend[0] == 200, suspend
+        assert request(opener, origin + "/api/v1/me", {"Cookie": member_cookie})[0] == 401
+        restore = request(opener, origin + "/api/v1/admin/accounts/" + str(member_profile["id"]) +
+                          "/suspension", headers, "PUT", b'{"suspended":false}')
+        assert restore[0] == 200, restore
+        publisher_suspend = request(opener, origin + "/api/v1/admin/publishers/acme/suspension",
+                                    headers, "PUT", b'{"suspended":true}')
+        assert publisher_suspend[0] == 200 and request(
+            opener, origin + "/api/v1/publishers/acme")[0] == 404
+        assert request(opener, origin + "/api/v1/admin/audit", headers)[0] == 200
         denied = request(opener, origin + "/api/v1/logout",
                          {"Cookie": session_cookie, "Origin": origin}, "POST")
         assert denied[0] == 403

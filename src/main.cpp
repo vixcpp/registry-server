@@ -64,10 +64,10 @@ int main(int argc, char **argv)
     registry::Registry service{registry::load_config(argv[1])};
     rix::ConcurrentServerConfig server;
     server.bind_address = "127.0.0.1";
-    server.max_active_connections = 32;
-    server.handler_workers = 4;
-    server.pending_handlers = 8;
-    server.operation_timeout_ms = 30000;
+    server.max_active_connections = service.config().max_active_connections;
+    server.handler_workers = service.config().handler_workers;
+    server.pending_handlers = service.config().pending_handlers;
+    server.operation_timeout_ms = service.config().operation_timeout_ms;
     server.keep_alive = true;
     server.port = service.config().port;
     server.max_stream_request_bytes = service.config().maximum_publication_bytes;
