@@ -171,6 +171,12 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         assert catalog_status == 200, (catalog_status, catalog_body)
         catalog = json.loads(catalog_body)
         assert catalog["total"] == 1 and catalog["packages"][0]["identity"] == "acme/answer"
+        searched = json.loads(request(endpoint + "/api/v1/catalog?q=answer&sort=popular&page=1", cert)[1])
+        assert searched["total"] == 1 and searched["packages"][0]["identity"] == "acme/answer"
+        publisher_status, publisher_body = request(endpoint + "/api/v1/catalog/publishers/acme", cert)
+        assert publisher_status == 200 and json.loads(publisher_body)["packages"] == 1
+        stats_status, stats_body = request(endpoint + "/api/v1/stats", cert)
+        assert stats_status == 200 and json.loads(stats_body)["packages"] == 1
         details_status, details_body = request(endpoint + "/api/v1/catalog/acme/answer", cert)
         assert details_status == 200
         details = json.loads(details_body)
@@ -259,6 +265,8 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         run(["vix", "install"], consumer, env)
         counted = json.loads(request(endpoint + "/api/v1/catalog/acme/answer", cert)[1])
         assert counted["downloads"] == 2, counted
+        stats = json.loads(request(endpoint + "/api/v1/stats", cert)[1])
+        assert stats["downloads"] == 2 and stats["versions"] == 1, stats
         run(["vix", "build", "app"], consumer, env)
         run(["vix", "run", "app"], consumer, env)
         run(["vix", "install", "--offline"], consumer, env)
