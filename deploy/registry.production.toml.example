@@ -23,6 +23,6 @@ operation-timeout-ms = 30000
 public-origin = "https://registry.vixcpp.com"
 api-origin = "https://api.registry.vixcpp.com"
 development = false
-administrator-github-id = 0 # Replace with the owner's immutable numeric GitHub ID.
+administrator-github-username = "replace-with-admin-username"
 github-client-id-env = "VIX_REGISTRY_GITHUB_CLIENT_ID"
 github-client-secret-env = "VIX_REGISTRY_GITHUB_CLIENT_SECRET"

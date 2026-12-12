@@ -150,21 +150,43 @@ namespace registry
       if (kind.empty() || detail::text(kind[0][0]) != "organization")
         return detail::error(422, "organization_required");
       auto body = request.json_body();
-      if (!body || !body->is_object() || !body->contains("github_id") ||
-          !(*body)["github_id"].is_number_integer() || !body->contains("role") ||
+      if (!body || !body->is_object() || !body->contains("github_username") ||
+          !(*body)["github_username"].is_string() || !body->contains("role") ||
           !(*body)["role"].is_string()) return detail::error(400, "invalid_invitation");
-      const auto target = (*body)["github_id"].get<std::int64_t>();
+      const auto username = (*body)["github_username"].get<std::string>();
       const auto invited_role = (*body)["role"].get<std::string>();
-      if (target <= 0 || (invited_role != "maintainer" && invited_role != "member"))
+      if (invited_role != "maintainer" && invited_role != "member")
         return detail::error(422, "invalid_invitation");
+      const auto resolved = detail::lookup_github_username(config_, username);
+      if (resolved.status == detail::GithubLookupStatus::invalid_username)
+        return detail::error(422, "invalid_github_username");
+      if (resolved.status == detail::GithubLookupStatus::not_found)
+        return detail::error(404, "github_account_not_found");
+      if (resolved.status == detail::GithubLookupStatus::rate_limited)
+        return detail::error(503, "github_rate_limited");
+      if (resolved.status != detail::GithubLookupStatus::found)
+        return detail::error(502, "github_identity_unavailable");
+      const auto target = std::to_string(resolved.id);
+      auto tx = database_.transaction();
+      if (!tx.query("SELECT 1 FROM memberships m JOIN accounts a ON a.id=m.account_id "
+            "WHERE m.publisher=? AND a.github_id=?", {name, target}).empty())
+        return detail::error(409, "already_a_member");
+      if (!tx.query("SELECT 1 FROM invitations WHERE publisher=? AND target_github_id=? "
+            "AND accepted_at IS NULL AND expires_at>?", {name, target, std::to_string(detail::now())}).empty())
+        return detail::error(409, "invitation_already_pending");
       auto id = detail::random_hex(16);
-      database_.execute("INSERT INTO invitations(id,publisher,target_github_id,role,expires_at,created_by) "
+      tx.execute("INSERT INTO invitations(id,publisher,target_github_id,role,expires_at,created_by) "
                         "VALUES(?,?,?,?,?,?)",
-                        {id, name, std::to_string(target), invited_role,
+                        {id, name, target, invited_role,
                          std::to_string(detail::now() + 7 * 86400), std::to_string(user->id)});
+      tx.execute("INSERT INTO audit_events(at,actor_id,action,subject) VALUES(?,?,?,?)",
+        {std::to_string(detail::now()), std::to_string(user->id),
+         "publisher.invite", std::string(name) + ":" + target});
+      tx.commit();
       rix::Response response;
       return response.created().json(rix::json("id", id, "publisher", name,
-          "github_id", target, "role", invited_role));
+          "github_username", resolved.login, "avatar_url", resolved.avatar_url,
+          "role", invited_role));
     });
 
     app.get("/api/v1/invitations", [this](const rix::Request &request)

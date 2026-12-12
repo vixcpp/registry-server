@@ -50,12 +50,36 @@ class OAuthFixture(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.calls.append((self.path, b""))
         token = self.headers.get("Authorization")
+        if self.path.startswith("/users/"):
+            if self.path == "/users/rate-limit":
+                self.send_response(429)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            profiles = {
+                "/users/example": {"id": 424242, "login": "example", "avatar_url": ""},
+                "/users/renamed": {"id": 424242, "login": "renamed", "avatar_url": ""},
+                "/users/member": {"id": 424243, "login": "member", "avatar_url": ""},
+            }
+            profile = profiles.get(self.path)
+            if profile is None:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            payload = json.dumps(profile).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
         if self.path != "/user" or token not in ("Bearer fixture-github-token",
                                                    "Bearer fixture-github-token-2"):
             self.send_response(401)
             self.end_headers()
             return
-        payload = (b'{"id":424243,"login":"member","name":"Member User","avatar_url":""}'
+        payload = (b'{"id":424243,"login":"member-renamed","name":"Member User","avatar_url":""}'
                    if token.endswith("-2") else
                    b'{"id":424242,"login":"example","name":"Example User","avatar_url":""}')
         self.send_response(200)
@@ -109,7 +133,7 @@ def run(exe, temp):
                       f'signing-key-file = "{private}"\ntls-certificate-file = "{cert}"\n'
                       f'tls-private-key-file = "{tls_key}"\n'
                       f'[web]\npublic-origin = "{origin}"\napi-origin = "{origin}"\n'
-                      'development = true\nadministrator-github-id = 424242\n'
+                      'development = true\nadministrator-github-username = "example"\n'
                       'github-client-id-env = "TEST_GITHUB_ID"\n'
                       'github-client-secret-env = "TEST_GITHUB_SECRET"\n'
                       f'github-authorize-url = "https://localhost:{oauth_port}/authorize"\n'
@@ -135,6 +159,8 @@ def run(exe, temp):
             time.sleep(0.05)
         else:
             raise AssertionError("Registry did not become ready")
+        assert ("/users/example", b"") in OAuthFixture.calls
+        OAuthFixture.calls.clear()
         status, headers, _ = request(opener, origin + "/auth/github/start")
         assert status == 302, status
         oauth_cookie = headers["Set-Cookie"].split(";", 1)[0]
@@ -230,15 +256,31 @@ def run(exe, temp):
             assert cli_process.wait(timeout=15) == 0, cli_process.stderr.read()
             reader.join(timeout=2)
             assert "Published example/sample@1.0.0" in "".join(output), (output, cli_process.stderr.read())
+            assert "Content sha256:" not in "".join(output)
+            assert origin + "/example/sample" in "".join(output)
             assert request(opener, origin + "/api/v1/catalog/example/sample")[0] == 200
             consumer = temp / "lifecycle-consumer"
             consumer.mkdir()
-            (consumer / "vix.toml").write_text('format = 1\n[project]\nname = "lifecycle-consumer"\n'
+            consumer_manifest = ('format = 1\n[project]\nname = "lifecycle-consumer"\n'
                 '[[targets]]\nname = "app"\nkind = "executable"\nsources = ["main.cpp"]\n')
+            (consumer / "vix.toml").write_text(consumer_manifest)
             (consumer / "main.cpp").write_text('int main() { return 0; }\n')
             cli_run("add", "example/sample", "--registry", "vix", "--version", "exact=1.0.0", cwd=consumer)
             cli_run("install", cwd=consumer)
             cli_run("install", "--offline", cwd=consumer)
+            trusted_ca = cli_env.pop("SSL_CERT_FILE")
+            untrusted_install = cli_run("install", cwd=consumer, succeeds=False)
+            assert "certificate" in untrusted_install.stderr.lower(), untrusted_install.stderr
+            cli_env["SSL_CERT_FILE"] = trusted_ca
+            original_registry_config = cli_env["VIX_REGISTRY_CONFIG"]
+            unavailable_config = temp / "registry-unavailable.toml"
+            unavailable_config.write_text(registry_config.read_text().replace(origin,
+                "https://localhost:65534"))
+            cli_env["VIX_REGISTRY_CONFIG"] = str(unavailable_config)
+            unavailable_install = cli_run("install", cwd=consumer, succeeds=False)
+            assert "connection refused" in unavailable_install.stderr.lower(), unavailable_install.stderr
+            cli_run("install", "--offline", cwd=consumer)
+            cli_env["VIX_REGISTRY_CONFIG"] = original_registry_config
             lifecycle_url = origin + "/api/v1/packages/example/sample/versions/1.0.0/lifecycle"
             assert request(opener, lifecycle_url, {"Content-Type": "application/json"}, "PUT",
                 b'{"state":"yanked","reason":"fixture withdrawal"}')[0] == 403
@@ -248,18 +290,31 @@ def run(exe, temp):
             version_record = json.loads(request(opener,
                 origin + "/api/v1/catalog/example/sample/versions/1.0.0")[2])
             assert version_record["state"] == "deprecated" and version_record["reason"] == "use a newer release"
-            assert "deprecated" in cli_run("update", cwd=consumer).stdout.lower()
+            deprecated = cli_run("update", cwd=consumer)
+            assert "warning: example/sample@1.0.0 is deprecated" in deprecated.stdout, \
+                (deprecated.stdout, deprecated.stderr)
+            assert "= note: use a newer release" in deprecated.stdout, \
+                (deprecated.stdout, deprecated.stderr)
             assert request(opener, lifecycle_url, headers, "PUT",
                 b'{"state":"yanked","reason":"withdrawn for testing"}')[0] == 200
-            assert "yanked" in cli_run("update", cwd=consumer).stdout.lower()
+            yanked = cli_run("update", cwd=consumer)
+            assert "warning: example/sample@1.0.0 is yanked" in yanked.stdout, \
+                (yanked.stdout, yanked.stderr)
             compatible = temp / "lifecycle-compatible"
             compatible.mkdir()
-            (compatible / "vix.toml").write_text((consumer / "vix.toml").read_text())
+            (compatible / "vix.toml").write_text(consumer_manifest)
             (compatible / "main.cpp").write_text('int main() { return 0; }\n')
             cli_run("add", "example/sample", "--registry", "vix",
                 "--version", "compatible=1.0.0", cwd=compatible, succeeds=False)
             assert request(opener, lifecycle_url, headers, "PUT",
                 b'{"state":"revoked","reason":"verified compromise"}')[0] == 200
+            revoked_exact = cli_run("add", "example/sample", "--registry", "vix",
+                "--version", "exact=1.0.0", cwd=compatible, succeeds=False)
+            assert "package version has been revoked" in revoked_exact.stderr
+            assert "verified compromise" in revoked_exact.stderr
+            refreshed = cli_run("install", cwd=consumer, succeeds=False)
+            assert "package version has been revoked" in refreshed.stderr
+            assert "verified compromise" in refreshed.stderr
             cli_run("update", cwd=consumer, succeeds=False)
             offline = cli_run("install", "--offline", cwd=consumer, succeeds=False)
             assert "revoked" in offline.stderr.lower()
@@ -287,9 +342,10 @@ def run(exe, temp):
             package_manifest.write_text(package_manifest.read_text().replace(
                 'version = "1.0.0"', 'version = "1.0.1"'))
             ci_environment = dict(cli_env, VIX_REGISTRY_TOKEN=token["token"], CI="true")
-            ci_publish = subprocess.run([cli, "publish"], cwd=package_root,
+            ci_publish = subprocess.run([cli, "publish", "--verbose"], cwd=package_root,
                 env=ci_environment, capture_output=True, text=True, timeout=20)
             assert ci_publish.returncode == 0 and "Published example/sample@1.0.1" in ci_publish.stdout, ci_publish.stderr
+            assert "Content sha256:" in ci_publish.stdout
             assert token["token"] not in ci_publish.stdout + ci_publish.stderr
         prepared = request(opener, origin + "/api/v1/authorizations",
                            {"Content-Type": "application/json"}, "POST",
@@ -369,8 +425,17 @@ def run(exe, temp):
                                json.dumps({"name": "acme", "kind": "organization"}).encode())
         assert organization[0] == 201, organization
         invited = request(opener, origin + "/api/v1/publishers/acme/invitations", headers, "POST",
-                          json.dumps({"github_id": 424243, "role": "maintainer"}).encode())
+                          json.dumps({"github_username": "member", "role": "maintainer"}).encode())
         assert invited[0] == 201, invited
+        assert json.loads(invited[2])["github_username"] == "member"
+        assert request(opener, origin + "/api/v1/publishers/acme/invitations", headers, "POST",
+            json.dumps({"github_username": "member", "role": "member"}).encode())[0] == 409
+        missing_invitation = request(opener, origin + "/api/v1/publishers/acme/invitations", headers, "POST",
+            json.dumps({"github_username": "missing", "role": "member"}).encode())
+        assert missing_invitation[0] == 404, missing_invitation
+        limited_invitation = request(opener, origin + "/api/v1/publishers/acme/invitations", headers, "POST",
+            json.dumps({"github_username": "rate-limit", "role": "member"}).encode())
+        assert limited_invitation[0] == 503, limited_invitation
         invitation_id = json.loads(invited[2])["id"]
         second_start = request(opener, origin + "/auth/github/start")
         assert second_start[0] == 302
@@ -385,6 +450,7 @@ def run(exe, temp):
         member_profile = json.loads(request(opener, origin + "/api/v1/me",
                                             {"Cookie": member_cookie})[2])
         assert member_profile["github_id"] == 424243 and not member_profile["administrator"]
+        assert member_profile["login"] == "member-renamed"
         member_headers = {"Cookie": member_cookie, "Origin": origin,
                           "X-CSRF-Token": member_profile["csrf_token"],
                           "Content-Type": "application/json"}
@@ -443,6 +509,38 @@ def run(exe, temp):
             server.kill()
             _, stderr = server.communicate()
         assert "fixture-secret" not in stderr and "fixture-github-token" not in stderr
+        original_config = config.read_text()
+        config.write_text(original_config.replace('administrator-github-username = "example"',
+                                                  'administrator-github-username = "member"'))
+        conflict = subprocess.run([str(exe), str(config)], env=env, cwd=temp,
+                                  capture_output=True, text=True, timeout=15)
+        assert conflict.returncode != 0 and "persisted GitHub identity" in conflict.stderr
+        restart_port = free_port()
+        restart_origin = f"https://localhost:{restart_port}"
+        config.write_text(original_config.replace('administrator-github-username = "example"',
+                                                  'administrator-github-username = "renamed"')
+                                  .replace(f"port = {api_port}", f"port = {restart_port}")
+                                  .replace(origin, restart_origin))
+        renamed = subprocess.Popen([str(exe), str(config)], env=env, cwd=temp,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        try:
+            for _ in range(100):
+                if renamed.poll() is not None:
+                    raise AssertionError(f"renamed administrator restart failed: {renamed.stderr.read()}")
+                try:
+                    if request(opener, restart_origin + "/health")[0] == 200:
+                        break
+                except (OSError, ssl.SSLError):
+                    pass
+                time.sleep(0.05)
+            else:
+                raise AssertionError("renamed administrator restart did not become ready")
+        finally:
+            renamed.send_signal(signal.SIGTERM)
+            renamed.communicate(timeout=10)
+        persisted = sqlite3.connect(temp / "data/platform.sqlite").execute(
+            "SELECT github_id,login FROM administrator_identity WHERE singleton=1").fetchone()
+        assert persisted == (424242, "renamed"), persisted
         oauth.shutdown()
         thread.join(timeout=5)
 

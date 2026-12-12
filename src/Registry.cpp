@@ -310,6 +310,11 @@ namespace registry
         if (*value <= 0) throw std::invalid_argument("administrator GitHub ID must be positive");
         config.administrator_github_id = static_cast<std::uint64_t>(*value);
       }
+      if (auto value = (*web)["administrator-github-username"].value<std::string>())
+      {
+        if (value->empty()) throw std::invalid_argument("administrator GitHub username is empty");
+        config.administrator_github_username = *value;
+      }
       config.github_client_id = env_secret(*web, "github-client-id-env");
       config.github_client_secret = env_secret(*web, "github-client-secret-env");
       if (config.github_client_id.empty() != config.github_client_secret.empty())
@@ -401,6 +406,58 @@ namespace registry
         publish_snapshot();
     }
     database_ = std::make_unique<Database>(config_.root / "platform.sqlite");
+    {
+      const auto saved = database_->query(
+        "SELECT github_id,login FROM administrator_identity WHERE singleton=1");
+      if (!saved.empty())
+      {
+        const auto durableId = static_cast<std::uint64_t>(detail::integer(saved[0][0]));
+        const auto durableLogin = detail::text(saved[0][1]);
+        if (config_.administrator_github_id && config_.administrator_github_id != durableId)
+          throw std::runtime_error("configured administrator GitHub ID conflicts with persisted identity");
+        if (!config_.administrator_github_username.empty() &&
+            config_.administrator_github_username != durableLogin)
+        {
+          const auto resolved = detail::lookup_github_username(
+            config_, config_.administrator_github_username);
+          if (resolved.status != detail::GithubLookupStatus::found || resolved.id != durableId)
+            throw std::runtime_error("configured administrator username does not match persisted GitHub identity");
+          database_->execute("UPDATE administrator_identity SET login=? WHERE singleton=1",
+            {resolved.login});
+        }
+        config_.administrator_github_id = durableId;
+      }
+      else if (config_.administrator_github_id || !config_.administrator_github_username.empty())
+      {
+        std::string resolvedLogin;
+        if (!config_.administrator_github_username.empty())
+        {
+          const auto resolved = detail::lookup_github_username(
+            config_, config_.administrator_github_username);
+          if (resolved.status != detail::GithubLookupStatus::found)
+            throw std::runtime_error("administrator GitHub username could not be verified during bootstrap");
+          if (config_.administrator_github_id && config_.administrator_github_id != resolved.id)
+            throw std::runtime_error("configured administrator GitHub ID and username identify different accounts");
+          config_.administrator_github_id = resolved.id;
+          resolvedLogin = resolved.login;
+        }
+        const auto priorAdmins = database_->query(
+          "SELECT github_id FROM accounts WHERE administrator=1");
+        for (const auto &row : priorAdmins)
+          if (static_cast<std::uint64_t>(detail::integer(row[0])) !=
+              config_.administrator_github_id)
+            throw std::runtime_error("configured administrator conflicts with existing account identity");
+        database_->execute("INSERT INTO administrator_identity(singleton,github_id,login) VALUES(1,?,?)",
+          {std::to_string(config_.administrator_github_id), resolvedLogin});
+      }
+      if (config_.administrator_github_id)
+      {
+        database_->execute("UPDATE accounts SET administrator=0 WHERE github_id<>?",
+          {std::to_string(config_.administrator_github_id)});
+        database_->execute("UPDATE accounts SET administrator=1 WHERE github_id=?",
+          {std::to_string(config_.administrator_github_id)});
+      }
+    }
     reconcile_catalog();
     platform_ = std::make_unique<Platform>(config_, *database_);
   }

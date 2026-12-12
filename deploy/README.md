@@ -60,7 +60,24 @@ VIX_REGISTRY_GITHUB_CLIENT_ID=<production OAuth app client ID>
 VIX_REGISTRY_GITHUB_CLIENT_SECRET=<production OAuth app secret>
 ```
 
-Set `administrator-github-id` in `registry.toml` to the owner's immutable numeric GitHub account ID. The first signer is never automatically an administrator. The backend stores sessions and tokens by hash; raw access tokens are shown only once. The OAuth app's homepage is `https://registry.vixcpp.com` and its exact callback URL is `https://api.registry.vixcpp.com/auth/github/callback`. Request no extra GitHub scopes. [GitHub's OAuth app setup](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app) requires the callback URL to be configured.
+Set `administrator-github-username` in `registry.toml` to the operator's GitHub login. On first startup the backend resolves it through GitHub and stores the immutable account ID in SQLite. A later username change is accepted only when GitHub resolves it to that same ID; a different account stops startup. Existing `administrator-github-id` configuration remains supported. If both fields are set, they must identify the same account. The first signer is never automatically an administrator. The backend stores sessions and tokens by hash; raw access tokens are shown only once. The OAuth app's homepage is `https://registry.vixcpp.com` and its exact callback URL is `https://api.registry.vixcpp.com/auth/github/callback`. Request no extra GitHub scopes. [GitHub's OAuth app setup](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app) requires the callback URL to be configured.
+
+To replace the administrator with a different GitHub account, stop the service and back up SQLite through the documented backup procedure. Then run this transaction on the stopped service database as the service user:
+
+```sh
+sudo -u vix-registry sqlite3 /var/lib/vix-registry/platform.sqlite <<'SQL'
+BEGIN IMMEDIATE;
+UPDATE sessions SET revoked_at=strftime('%s','now') WHERE account_id IN
+  (SELECT id FROM accounts WHERE github_id=(SELECT github_id FROM administrator_identity WHERE singleton=1));
+UPDATE access_tokens SET revoked_at=strftime('%s','now') WHERE owner_id IN
+  (SELECT id FROM accounts WHERE github_id=(SELECT github_id FROM administrator_identity WHERE singleton=1));
+UPDATE accounts SET administrator=0 WHERE github_id=(SELECT github_id FROM administrator_identity WHERE singleton=1);
+DELETE FROM administrator_identity WHERE singleton=1;
+COMMIT;
+SQL
+```
+
+Change the configured username or ID, start the service, and verify the newly persisted ID before accepting traffic. Do not rename a username to transfer this authority.
 
 The backend allows only `https://registry.vixcpp.com` as a browser origin. Keep `public-origin`, `api-origin`, the Vercel domain and OAuth callback aligned. For local development, use HTTPS Vite and HTTPS localhost API on different ports with the same trusted local certificate authority; use `[web] development=true` only in an isolated local config to override GitHub fixture endpoints. Do not carry development overrides into production.
 
@@ -72,7 +89,7 @@ sudo install -m 0600 -o vix-registry -g vix-registry environment /etc/vix-regist
 sudo grep -nE 'replace-with|<production|administrator-github-id = 0' /etc/vix-registry/registry.toml /etc/vix-registry/environment
 ```
 
-The final `grep` command must find no placeholders. Supply the numeric GitHub administrator ID and the two OAuth secrets through the indicated files; keep both files out of Git.
+The final `grep` command must find no placeholders. Supply the GitHub administrator username and the two OAuth secrets through the indicated files; keep both files out of Git.
 
 ## 3. DNS, proxy and frontend
 

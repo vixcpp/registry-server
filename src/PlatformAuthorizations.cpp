@@ -68,6 +68,7 @@ namespace registry
       rix::Response response;
       return response.created().header("Cache-Control", "no-store").json(rix::json(
           "authorization_url", config_.public_origin + "/authorize?code=" + code,
+          "package_url", config_.public_origin + "/" + publisher + "/" + package,
           "code", code, "poll_token", poll, "expires_in", 600, "interval", 2));
     });
 

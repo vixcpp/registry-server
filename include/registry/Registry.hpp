@@ -41,6 +41,7 @@ namespace registry
     std::string github_client_id;
     std::string github_client_secret;
     std::uint64_t administrator_github_id{};
+    std::string administrator_github_username;
     bool development{};
     std::string github_authorize_url{"https://github.com/login/oauth/authorize"};
     std::string github_token_host{"github.com"};

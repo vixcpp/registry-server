@@ -12,8 +12,19 @@
 #include <ctime>
 #include <stdexcept>
 
+namespace registry { struct Config; }
+
 namespace registry::detail
 {
+  enum class GithubLookupStatus { found, invalid_username, not_found, rate_limited, unavailable };
+  struct GithubLookupResult
+  {
+    GithubLookupStatus status{GithubLookupStatus::unavailable};
+    std::uint64_t id{};
+    std::string login;
+    std::string avatar_url;
+  };
+  GithubLookupResult lookup_github_username(const Config &config, std::string_view username);
   inline std::int64_t now() { return static_cast<std::int64_t>(std::time(nullptr)); }
 
   inline std::string random_hex(std::size_t bytes = 32)

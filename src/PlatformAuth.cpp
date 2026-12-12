@@ -8,6 +8,42 @@
 
 namespace registry
 {
+  namespace detail
+  {
+    GithubLookupResult lookup_github_username(const Config &config, std::string_view username)
+    {
+      if (username.empty() || username.size() > 39 || username.front() == '-' || username.back() == '-')
+        return {GithubLookupStatus::invalid_username};
+      for (char ch : username)
+        if (!((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+              (ch >= '0' && ch <= '9') || ch == '-'))
+          return {GithubLookupStatus::invalid_username};
+      try
+      {
+        const auto reply = https_request(config.github_user_host, config.github_user_port,
+          "/users/" + std::string(username), "GET", "",
+          {{"Accept", "application/vnd.github+json"}}, config.github_ca_file);
+        if (reply.status == 404) return {GithubLookupStatus::not_found};
+        if (reply.status == 429) return {GithubLookupStatus::rate_limited};
+        if (reply.status != 200) return {GithubLookupStatus::unavailable};
+        const auto body = rix::Json::parse(reply.body, nullptr, false);
+        if (!body.is_object() || !body.contains("id") ||
+            !(body["id"].is_number_integer() || body["id"].is_number_unsigned()) ||
+            !body.contains("login") || !body["login"].is_string())
+          return {GithubLookupStatus::unavailable};
+        const auto id = body["id"].get<std::int64_t>();
+        const auto login = body["login"].get<std::string>();
+        if (id <= 0 || login.empty() || login.size() > 128)
+          return {GithubLookupStatus::unavailable};
+        std::string avatar;
+        if (body.contains("avatar_url") && body["avatar_url"].is_string())
+          avatar = body["avatar_url"].get<std::string>().substr(0, 512);
+        return {GithubLookupStatus::found, static_cast<std::uint64_t>(id), login, avatar};
+      }
+      catch (const std::exception &) { return {GithubLookupStatus::unavailable}; }
+    }
+  }
+
   std::optional<Platform::Account> Platform::account(const rix::Request &request)
   {
     const auto secret = detail::cookie(request.header("Cookie"), "vix_registry_session");
