@@ -18,7 +18,7 @@ The signed protocol-v1 metadata head and immutable P10O objects remain the packa
 - Native Release Registry build with the Git-pinned Rix package; no CMake or Ninja.
 - `vix test`: database contract 1/1, including the prior-schema migration.
 - Local OAuth fixture: account, session, publisher, membership, token, browser-grant approval/denial/expiry, CI token publication, revoked/expired token rejection and replay workflow passed with the installed Release CLI.
-- Registry protocol end to end: publication, signed resolution, transitive dependency, integrity rejection, native compilation, offline reuse and restart passed. The same test verifies catalog listing, version details, attributed CLI acquisition, and a mismatched embedded contract rejection.
+- Registry protocol end to end: publication, signed resolution, transitive dependency, integrity rejection, native compilation, offline reuse and restart passed. The same test verifies catalog search, publisher and Registry totals, version details, attributed CLI acquisition, exclusion of an interrupted 5 MiB transfer from download counts, and a mismatched embedded contract rejection.
 - Cold backup/restore fixture passed verified restoration, tamper rejection and preservation of existing destinations.
 - Vix CLI settled full suite 124/124. An initial parallel run had one isolated interactive test failure (123/124); the test passed alone and in the repeat full suite.
 - Frontend TypeScript typecheck and Vite build passed. Headless Chrome rendered the production shell and, in the optional integrated fixture, a real package description and Vix installation command from the local HTTPS API.

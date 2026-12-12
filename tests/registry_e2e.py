@@ -326,6 +326,25 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         run(["vix", "run", "app"], transitive, env)
         run(["vix", "install", "--offline"], transitive, env)
 
+        # A transfer stopped by the client must not look like a completed download.
+        package_manifest.write_text(package_manifest.read_text().replace(
+            'version = "1.1.0"', 'version = "1.2.0"'))
+        (publisher / "payload.bin").write_bytes(b"x" * (5 * 1024 * 1024))
+        run(["vix", "publish"], publisher, env)
+        context = ssl.create_default_context(cafile=str(cert))
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as raw:
+            raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1024)
+            raw.settimeout(5)
+            raw.connect(("127.0.0.1", port))
+            stream = context.wrap_socket(raw, server_hostname="localhost")
+            stream.sendall(b"GET /api/v1/catalog/acme/answer/versions/1.2.0/download "
+                           b"HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            assert stream.recv(512).startswith(b"HTTP/1.1 200")
+            stream.close()
+        time.sleep(0.5)
+        partial = json.loads(request(endpoint + "/api/v1/catalog/acme/answer/versions/1.2.0", cert)[1])
+        assert partial["downloads"] == 0, partial
+
         head = data_root / "metadata/v1/registries/vix/head.toml"
         original = head.read_bytes()
         head.write_bytes(original.replace(b'signature = "', b'signature = "00', 1))
@@ -344,7 +363,7 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         else:
             raise AssertionError("Registry did not reload persisted metadata")
         assert request(endpoint + "/metadata/v1/registries/vix/head.toml", cert)[0] == 200
-        print("Registry end-to-end passed: two versions, transitive dependency, signed resolution, integrity rejection, build, run, offline reuse, restart" +
+        print("Registry end-to-end passed: versions, transitive dependency, signed resolution, integrity rejection, completed and interrupted downloads, build, run, offline reuse, restart" +
               (", live frontend package page" if frontend else ""))
     finally:
         if process.poll() is None:
