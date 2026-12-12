@@ -4,7 +4,7 @@ The signed protocol-v1 metadata head and immutable P10O objects remain the packa
 
 | Area | State | Evidence or remaining work |
 | --- | --- | --- |
-| Vix Developer Experience baseline | Validated | Active `3.0.0-dev.3651a771`; CLI 124/124, SDK 71/71, installed native 41/41 and standalone 45/45. |
+| Vix Developer Experience baseline | Validated | X2 completed at `3.0.0-dev.3651a771`; official Registry integration is active as `3.0.0-dev.e755b382`. CLI 124/124, installed native 41/41 and standalone 45/45. |
 | GitHub OAuth and sessions | Locally validated | Isolated HTTPS GitHub fixture, state replay rejection, secure host-only cookies, CSRF and logout. Live GitHub credentials remain unavailable. |
 | Publisher roles and invitations | Locally validated | Personal and organization publishers, role transfer, invitation acceptance and last-owner guard in `platform_auth_e2e.py`. |
 | Scoped access tokens and browser grants | Locally validated | Hash-only expiring tokens and grants, approval, denial, expiry, replay rejection, browser grant publication with the candidate CLI, and token revocation in the HTTPS fixture. Live GitHub authentication remains untested. |
@@ -22,6 +22,7 @@ The signed protocol-v1 metadata head and immutable P10O objects remain the packa
 - Cold backup/restore fixture passed verified restoration, tamper rejection and preservation of existing destinations.
 - Vix CLI settled full suite 124/124. An initial parallel run had one isolated interactive test failure (123/124); the test passed alone and in the repeat full suite.
 - Frontend TypeScript typecheck and Vite build passed. Headless Chrome rendered the production shell and, in the optional integrated fixture, a real package description and Vix installation command from the local HTTPS API.
+- The matching optimized Release Vix CLI and full eight-component SDK are active as `3.0.0-dev.e755b382`; nine SDK artifact hashes match metadata. The previous complete `3.0.0-dev.3651a771` stage was run before activation and remains rollback. The installed CLI passed browser-grant and Registry lifecycle fixtures; native SDK 41/41 and standalone SDK 45/45 passed. Rix `vix test` passed 1/1 with the new command.
 
 ## Boundaries
 
