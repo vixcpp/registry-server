@@ -84,6 +84,10 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
+    frontend = os.environ.get("REGISTRY_FRONTEND")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        web_port = probe.getsockname()[1]
     data_root = base / "data"
     config = base / "registry.toml"
     config.write_text(f'format = 1\nregistry-id = "vix"\nauthority-id = "vix-authority"\n'
@@ -91,6 +95,8 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
                       f'data-root = "{data_root}"\nsigning-key-file = "{private}"\n'
                       f'tls-certificate-file = "{cert}"\ntls-private-key-file = "{tls_key}"\n'
                       'maximum-publication-bytes = 8388608\n'
+                      + (f'[web]\npublic-origin = "https://localhost:{web_port}"\n'
+                         f'api-origin = "https://localhost:{port}"\n' if frontend else '') +
                       '[publisher-token-env]\nacme = "VIX_TEST_TOKEN"\n')
     env["VIX_TEST_TOKEN"] = "publisher-token"
     env["SSL_CERT_FILE"] = str(cert)
@@ -171,6 +177,43 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         assert details["latest_version"] == "1.0.0" and details["downloads"] == 0
         assert details["description"] == "A tiny library that returns the answer."
         assert details["readme"].startswith("# Answer") and details["license_text"] == "Test license text.\n"
+        if frontend:
+            frontend_environment = dict(env, VITE_REGISTRY_API_URL=endpoint,
+                                        VIX_REGISTRY_WEB_CERT=str(cert),
+                                        VIX_REGISTRY_WEB_KEY=str(tls_key))
+            web = subprocess.Popen(["npm", "run", "dev", "--", "--port", str(web_port),
+                                    "--strictPort"], cwd=frontend, env=frontend_environment,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   start_new_session=True)
+            try:
+                for _ in range(100):
+                    if web.poll() is not None:
+                        raise AssertionError(f"Frontend exited: {web.stderr.read()}")
+                    try:
+                        with urllib.request.urlopen(f"https://localhost:{web_port}/", context=
+                                                    ssl.create_default_context(cafile=str(cert)), timeout=2):
+                            break
+                    except (OSError, ssl.SSLError):
+                        time.sleep(0.05)
+                else:
+                    raise AssertionError("Frontend did not start")
+                browser = subprocess.run([
+                    "google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
+                    "--disable-dev-shm-usage", "--no-proxy-server",
+                    "--ignore-certificate-errors", f"--user-data-dir={base / 'chrome-profile'}",
+                    "--virtual-time-budget=6000", "--dump-dom",
+                    f"https://localhost:{web_port}/acme/answer"],
+                    capture_output=True, text=True, timeout=25)
+                assert browser.returncode == 0, browser.stderr[-2000:]
+                assert "A tiny library that returns the answer." in browser.stdout, browser.stdout[-3000:]
+                assert "vix add acme/answer" in browser.stdout
+            finally:
+                os.killpg(web.pid, signal.SIGTERM)
+                try:
+                    web.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    os.killpg(web.pid, signal.SIGKILL)
+                    web.communicate()
         version_status, version_body = request(endpoint + "/api/v1/catalog/acme/answer/versions/1.0.0", cert)
         assert version_status == 200 and json.loads(version_body)["version"] == "1.0.0"
         download_status, download_body = request(
@@ -293,7 +336,8 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         else:
             raise AssertionError("Registry did not reload persisted metadata")
         assert request(endpoint + "/metadata/v1/registries/vix/head.toml", cert)[0] == 200
-        print("Registry end-to-end passed: two versions, transitive dependency, signed resolution, integrity rejection, build, run, offline reuse, restart")
+        print("Registry end-to-end passed: two versions, transitive dependency, signed resolution, integrity rejection, build, run, offline reuse, restart" +
+              (", live frontend package page" if frontend else ""))
     finally:
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)

@@ -9,7 +9,7 @@ The signed protocol-v1 metadata head and immutable P10O objects remain the packa
 | Publisher roles and invitations | Locally validated | Personal and organization publishers, role transfer, invitation acceptance and last-owner guard in `platform_auth_e2e.py`. |
 | Scoped access tokens and browser grants | Locally validated | Hash-only expiring tokens and grants, approval, denial, expiry, replay rejection, browser grant publication with the candidate CLI, and token revocation in the HTTPS fixture. Live GitHub authentication remains untested. |
 | Catalog and downloads | Locally validated | Signed-state reconciliation, bounded README/license extraction, search and version pages, attributed daily counts and CLI acquisition; digest URL remains compatible and unattributed. File responses use incremental integrity hashing. The current package contract lacks source URL and SPDX license fields. |
-| Frontend | Built and smoke-tested | Complete TypeScript/Vue rewrite with public pages, dashboard, authorization and administration. `vue-tsc` and Vite production build pass; headless Chrome renders the new shell. Authenticated browser behavior is covered through backend HTTPS API fixtures, not a full live browser campaign. The old generated package index is excluded from distribution. |
+| Frontend | Built and locally integrated | Complete TypeScript/Vue rewrite with public pages, dashboard, authorization and administration. `vue-tsc` and Vite production build pass; headless Chrome renders a real published package through the local HTTPS API. Authenticated browser behavior is covered through backend HTTPS API fixtures, not a full live browser campaign. The old generated package index is excluded from distribution. |
 | Official CLI integration | Locally validated | Official HTTPS route, interactive browser-assisted publication, CI token environment, attributed acquisition with digest fallback, and missing-trust fail-closed behavior. Real production Ed25519 key is unavailable. |
 | Administration and deployment | Prepared | Suspension, discovery hiding and audit fixture passed. Single-VPS systemd/Nginx templates, Vercel configuration and cold backup/restore scripts are present. VPS, production credentials, DNS, public Rix Git revision and Vercel remain external prerequisites. |
 
@@ -21,7 +21,7 @@ The signed protocol-v1 metadata head and immutable P10O objects remain the packa
 - Registry protocol end to end: publication, signed resolution, transitive dependency, integrity rejection, native compilation, offline reuse and restart passed. The same test verifies catalog listing, version details, attributed CLI acquisition, and a mismatched embedded contract rejection.
 - Cold backup/restore fixture passed verified restoration, tamper rejection and preservation of existing destinations.
 - Vix CLI settled full suite 124/124. An initial parallel run had one isolated interactive test failure (123/124); the test passed alone and in the repeat full suite.
-- Frontend TypeScript typecheck and Vite build passed. Headless Chrome rendered the production shell; the default API was unavailable in this isolated smoke test and displayed a visible error state.
+- Frontend TypeScript typecheck and Vite build passed. Headless Chrome rendered the production shell and, in the optional integrated fixture, a real package description and Vix installation command from the local HTTPS API.
 
 ## Boundaries
 
