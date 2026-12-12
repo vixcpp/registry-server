@@ -13,6 +13,21 @@ vix build registry_server -r
 
 Inspect the selected Release artifact under `.vix/build/<build-id>/backend/registry_server`. Stage that exact executable and its sibling `.vix-runtime` directory together in a versioned directory such as `/opt/vix-registry/releases/<registry-commit>/`. The Rix and Vix native build needs neither CMake nor Ninja. The deployed executable needs OS runtime libraries, `libsqlite3.so.0`, and the managed libraries in `.vix-runtime`; it needs no Vix CLI or compiler at run time. Verify with `ldd`, `readelf -d` and an isolated run before activating the version. Keep previous release directories for rollback.
 
+After obtaining the VPS and a trusted build artifact, replace `<registry-commit>` and `<artifact-dir>` with the verified values:
+
+```sh
+sudo useradd --system --home-dir /var/lib/vix-registry --shell /usr/sbin/nologin vix-registry
+sudo install -d -m 0700 -o vix-registry -g vix-registry /var/lib/vix-registry /etc/vix-registry
+sudo install -d -m 0755 /opt/vix-registry/releases/<registry-commit>
+sudo install -m 0755 <artifact-dir>/registry_server /opt/vix-registry/releases/<registry-commit>/registry_server
+sudo cp -a <artifact-dir>/.vix-runtime /opt/vix-registry/releases/<registry-commit>/.vix-runtime
+sudo chown -R root:root /opt/vix-registry/releases/<registry-commit>
+ldd /opt/vix-registry/releases/<registry-commit>/registry_server
+readelf -d /opt/vix-registry/releases/<registry-commit>/registry_server
+```
+
+Run the executable from this release directory with a disposable local configuration before switching `current`; verify that every managed library resolves inside the copied `.vix-runtime` tree. The production service uses the same artifact and runtime tree.
+
 Create a dedicated unprivileged `vix-registry` system user. Make `/var/lib/vix-registry` and `/etc/vix-registry` mode `0700`, owned by that user. The signing and backend TLS private keys must be regular files with mode `0600`. The service always listens on `127.0.0.1:8443`; never expose that port through the firewall. Install `deploy/vix-registry.service` in `/etc/systemd/system/`, `deploy/nginx-api.conf` in the Nginx site configuration and a filled copy of `deploy/registry.production.toml.example` in `/etc/vix-registry/registry.toml`.
 
 Generate a new production signing key with the staged executable:
@@ -24,6 +39,17 @@ registry_server --generate-key /etc/vix-registry/signing.raw /etc/vix-registry/s
 Run the command as the service user in the private configuration directory. Keep `signing.raw` out of Git and backups accessible to untrusted users. Use a stable, unique production `key-id`; do not use fixture keys. The signed metadata key is distinct from the HTTPS certificate key.
 
 Generate an internal TLS certificate with a `localhost` subject alternative name for the backend, keep its private key under `/etc/vix-registry`, and set its paths in the config. Obtain a publicly trusted TLS certificate for `api.registry.vixcpp.com` at Nginx. The sample proxy verifies the backend certificate using `proxy_ssl_verify on`, `proxy_ssl_trusted_certificate` and `proxy_ssl_name localhost`; update paths if the certificate layout differs. [Nginx's proxy TLS directives](https://nginx.org/en/docs/http/ngx_http_proxy_module.html) document these checks.
+
+For a single-node internal proxy certificate, one reproducible option is:
+
+```sh
+sudo -u vix-registry openssl req -x509 -newkey rsa:3072 -sha256 -nodes -days 365 \
+  -subj /CN=localhost -addext subjectAltName=DNS:localhost \
+  -keyout /etc/vix-registry/backend.key -out /etc/vix-registry/backend.pem
+sudo chmod 0600 /etc/vix-registry/backend.key
+```
+
+Renew it before expiry and restart Nginx and the backend after renewal. The public API certificate is separate and must be issued for `api.registry.vixcpp.com` through the VPS operator's ACME process.
 
 ## 2. Secrets and identity
 
@@ -38,6 +64,16 @@ Set `administrator-github-id` in `registry.toml` to the owner's immutable numeri
 
 The backend allows only `https://registry.vixcpp.com` as a browser origin. Keep `public-origin`, `api-origin`, the Vercel domain and OAuth callback aligned. For local development, use HTTPS Vite and HTTPS localhost API on different ports with the same trusted local certificate authority; use `[web] development=true` only in an isolated local config to override GitHub fixture endpoints. Do not carry development overrides into production.
 
+Install the filled configuration and environment with private file modes, then check that all placeholders are gone:
+
+```sh
+sudo install -m 0600 -o vix-registry -g vix-registry registry.toml /etc/vix-registry/registry.toml
+sudo install -m 0600 -o vix-registry -g vix-registry environment /etc/vix-registry/environment
+sudo grep -nE 'replace-with|<production|administrator-github-id = 0' /etc/vix-registry/registry.toml /etc/vix-registry/environment
+```
+
+The final `grep` command must find no placeholders. Supply the numeric GitHub administrator ID and the two OAuth secrets through the indicated files; keep both files out of Git.
+
 ## 3. DNS, proxy and frontend
 
 Create an A and, if applicable, AAAA record for `api.registry.vixcpp.com` pointing to the VPS. Allow inbound 22 (restricted operational access), 80 and 443; reject inbound 8443. Configure Nginx with the public certificate, verify `nginx -t`, then enable the service and Nginx. Check:
@@ -50,6 +86,22 @@ journalctl -u vix-registry -n 100 --no-pager
 ```
 
 Create a Vercel project from `registry-web`, set `VITE_REGISTRY_API_URL=https://api.registry.vixcpp.com` for production and build with `npm run build`. Add `registry.vixcpp.com` in the Vercel domain settings and use the exact DNS record Vercel displays for that project. Do not hardcode a generic CNAME target; [Vercel's domain setup](https://vercel.com/docs/domains/working-with-domains/add-a-domain) describes the project-specific record. The frontend contains no OAuth secret or signing key.
+
+After installing the public certificate and checking the proxy paths, activate and observe the service:
+
+```sh
+sudo install -m 0644 deploy/vix-registry.service /etc/systemd/system/vix-registry.service
+sudo install -m 0644 deploy/nginx-api.conf /etc/nginx/sites-available/vix-registry-api
+sudo ln -s /etc/nginx/sites-available/vix-registry-api /etc/nginx/sites-enabled/vix-registry-api
+sudo nginx -t
+sudo systemctl daemon-reload
+sudo ln -s /opt/vix-registry/releases/<registry-commit> /opt/vix-registry/current.new
+sudo mv -Tf /opt/vix-registry/current.new /opt/vix-registry/current
+sudo systemctl enable --now vix-registry
+sudo systemctl reload nginx
+```
+
+Check the distribution's actual executable and runtime paths before this step. The Nginx site symlink command assumes a Debian-style `sites-available` layout; adapt the site installation path on distributions with another layout. Keep port 8443 loopback-only and blocked by the VPS firewall.
 
 ## 4. Production trust bootstrap
 
