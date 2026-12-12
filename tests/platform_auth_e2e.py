@@ -235,6 +235,15 @@ def run(exe, temp):
         assert token["token"].startswith("vixr_")
         listed = request(opener, origin + "/api/v1/tokens", headers)
         assert listed[0] == 200 and token["token"].encode() not in listed[2]
+        if cli:
+            package_manifest = package_root / "vix.package.toml"
+            package_manifest.write_text(package_manifest.read_text().replace(
+                'version = "1.0.0"', 'version = "1.0.1"'))
+            ci_environment = dict(cli_env, VIX_REGISTRY_TOKEN=token["token"], CI="true")
+            ci_publish = subprocess.run([cli, "publish"], cwd=package_root,
+                env=ci_environment, capture_output=True, text=True, timeout=20)
+            assert ci_publish.returncode == 0 and "Published example/sample@1.0.1" in ci_publish.stdout, ci_publish.stderr
+            assert token["token"] not in ci_publish.stdout + ci_publish.stderr
         prepared = request(opener, origin + "/api/v1/authorizations",
                            {"Content-Type": "application/json"}, "POST",
                            json.dumps({"registry": "vix", "publisher": "example",
@@ -285,6 +294,26 @@ def run(exe, temp):
         revoked = request(opener, origin + "/api/v1/tokens/" + token["id"], headers, "DELETE")
         assert revoked[0] == 204
         assert json.loads(request(opener, origin + "/api/v1/tokens", headers)[2])["tokens"][0]["revoked"]
+        if cli:
+            package_manifest.write_text(package_manifest.read_text().replace(
+                'version = "1.0.1"', 'version = "1.0.2"'))
+            revoked_publish = subprocess.run([cli, "publish"], cwd=package_root,
+                env=ci_environment, capture_output=True, text=True, timeout=20)
+            assert revoked_publish.returncode != 0 and token["token"] not in (
+                revoked_publish.stdout + revoked_publish.stderr)
+            expiring = request(opener, origin + "/api/v1/tokens", headers, "POST",
+                json.dumps({"name": "expiring", "publisher": "example",
+                            "package": "sample", "expires_in_days": 1}).encode())
+            assert expiring[0] == 201
+            expiring_token = json.loads(expiring[2])
+            with sqlite3.connect(temp / "data/platform.sqlite") as database:
+                database.execute("UPDATE access_tokens SET expires_at=1 WHERE id=?",
+                                 (expiring_token["id"],))
+            expired_environment = dict(cli_env, VIX_REGISTRY_TOKEN=expiring_token["token"], CI="true")
+            expired_publish = subprocess.run([cli, "publish"], cwd=package_root,
+                env=expired_environment, capture_output=True, text=True, timeout=20)
+            assert expired_publish.returncode != 0 and expiring_token["token"] not in (
+                expired_publish.stdout + expired_publish.stderr)
         calls_before_replay = len(OAuthFixture.calls)
         replay = request(opener, origin + f"/auth/github/callback?state={state}&code=fixture-code",
                          {"Cookie": oauth_cookie})

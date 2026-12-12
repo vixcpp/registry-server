@@ -7,7 +7,7 @@ The signed protocol-v1 metadata head and immutable P10O objects remain the packa
 | Vix Developer Experience baseline | Validated | X2 completed at `3.0.0-dev.3651a771`; official Registry integration is active as `3.0.0-dev.e755b382`. CLI 124/124, installed native 41/41 and standalone 45/45. |
 | GitHub OAuth and sessions | Locally validated | Isolated HTTPS GitHub fixture, state replay rejection, secure host-only cookies, CSRF and logout. Live GitHub credentials remain unavailable. |
 | Publisher roles and invitations | Locally validated | Personal and organization publishers, role transfer, invitation acceptance and last-owner guard in `platform_auth_e2e.py`. |
-| Scoped access tokens and browser grants | Locally validated | Hash-only expiring tokens and grants, approval, denial, expiry, replay rejection, browser grant publication with the candidate CLI, and token revocation in the HTTPS fixture. Live GitHub authentication remains untested. |
+| Scoped access tokens and browser grants | Locally validated | Hash-only expiring tokens and grants, approval, denial, expiry, replay rejection, browser grant and CI-token publications with the installed CLI, and revoked/expired token publication rejection in the HTTPS fixture. Live GitHub authentication remains untested. |
 | Catalog and downloads | Locally validated | Signed-state reconciliation, bounded README/license extraction, search and version pages, attributed daily counts and CLI acquisition; digest URL remains compatible and unattributed. File responses use incremental integrity hashing. The current package contract lacks source URL and SPDX license fields. |
 | Frontend | Built and locally integrated | Complete TypeScript/Vue rewrite with public pages, dashboard, authorization and administration. `vue-tsc` and Vite production build pass; headless Chrome renders a real published package through the local HTTPS API. Authenticated browser behavior is covered through backend HTTPS API fixtures, not a full live browser campaign. The old generated package index is excluded from distribution. |
 | Official CLI integration | Locally validated | Official HTTPS route, interactive browser-assisted publication, CI token environment, attributed acquisition with digest fallback, and missing-trust fail-closed behavior. Real production Ed25519 key is unavailable. |
@@ -17,7 +17,7 @@ The signed protocol-v1 metadata head and immutable P10O objects remain the packa
 
 - Native Release Registry build with the Git-pinned Rix package; no CMake or Ninja.
 - `vix test`: database contract 1/1, including the prior-schema migration.
-- Local OAuth fixture: account, session, publisher, membership, token, browser-grant approval/denial/expiry and replay workflow passed with the candidate CLI.
+- Local OAuth fixture: account, session, publisher, membership, token, browser-grant approval/denial/expiry, CI token publication, revoked/expired token rejection and replay workflow passed with the installed Release CLI.
 - Registry protocol end to end: publication, signed resolution, transitive dependency, integrity rejection, native compilation, offline reuse and restart passed. The same test verifies catalog listing, version details, attributed CLI acquisition, and a mismatched embedded contract rejection.
 - Cold backup/restore fixture passed verified restoration, tamper rejection and preservation of existing destinations.
 - Vix CLI settled full suite 124/124. An initial parallel run had one isolated interactive test failure (123/124); the test passed alone and in the repeat full suite.
