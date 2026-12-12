@@ -4,7 +4,7 @@ The Registry is a C++20 application built with Rix and the native Vix Toolchain.
 
 ## Build and local validation
 
-The native manifest pins the unified Rix Git package at commit `7f94853a84ae60151479550c4f802bf79ebd9295`. This commit is currently local; the canonical Git revision must become accessible before a clean public build. No Rix source, submodule, CMake project or Ninja workflow is embedded here.
+The native manifest pins the unified Rix Git package at commit `7f94853a84ae60151479550c4f802bf79ebd9295`, published on the canonical Rix `main` branch. No Rix source, submodule, CMake project or Ninja workflow is embedded here.
 
 ```sh
 vix install

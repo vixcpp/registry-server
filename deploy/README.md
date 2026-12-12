@@ -1,6 +1,6 @@
 # Single-VPS deployment preparation
 
-These files prepare the service; they do not deploy it. The currently local Rix Git revision in `vix.lock` must be published to the canonical Git remote before a clean VPS build can resolve it. The production Ed25519 signing key, GitHub OAuth credentials, VPS, DNS records and Vercel project do not yet exist.
+These files prepare the service; they do not deploy it. The Rix Git revision in `vix.lock` is published on the canonical remote. The production Ed25519 signing key, GitHub OAuth credentials, VPS, DNS records and Vercel project do not yet exist.
 
 ## 1. Build and stage
 
