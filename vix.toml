@@ -7,7 +7,7 @@ cxx-standard = "c++20"
 [[targets]]
 name = "registry_server"
 kind = "executable"
-sources = ["src/main.cpp", "src/Registry.cpp", "src/Protocol.cpp"]
+sources = ["src/main.cpp", "src/Registry.cpp", "src/RegistryCatalog.cpp", "src/Protocol.cpp", "src/Database.cpp", "src/Platform.cpp", "src/PlatformAuth.cpp", "src/PlatformPublishers.cpp", "src/PlatformTokens.cpp", "src/PlatformAuthorizations.cpp", "src/OutboundHttps.cpp"]
 [targets.includes]
 private = ["include", "third_party/tomlplusplus"]
 [targets.sdk]
@@ -21,4 +21,15 @@ visibility = "private"
 alias = "rix"
 source = "git"
 repository = "https://github.com/rixcpp/rix.git"
-revision = { commit = "c34c1d070b4f560924ead62c3db6725f5a219d5c" }
+revision = { commit = "7f94853a84ae60151479550c4f802bf79ebd9295" }
+
+[[targets]]
+name = "database_contract"
+kind = "executable"
+sources = ["tests/database_contract.cpp", "src/Database.cpp"]
+[targets.includes]
+private = ["include"]
+
+[[tests]]
+name = "database_contract"
+target = "database_contract"

@@ -1,17 +1,20 @@
 #pragma once
 
 #include <registry/Protocol.hpp>
+#include <registry/Database.hpp>
 #include <rix/rix.hpp>
 
 #include <array>
 #include <filesystem>
 #include <map>
 #include <mutex>
+#include <memory>
 #include <string>
 #include <vector>
 
 namespace registry
 {
+  class Platform;
   struct Config
   {
     std::string registry_id;
@@ -24,6 +27,20 @@ namespace registry
     std::map<std::string, std::string> publisher_tokens;
     std::uint16_t port{8443};
     std::size_t maximum_publication_bytes{8 * 1024 * 1024};
+    std::string public_origin{"https://registry.vixcpp.com"};
+    std::string api_origin;
+    std::string github_client_id;
+    std::string github_client_secret;
+    std::uint64_t administrator_github_id{};
+    bool development{};
+    std::string github_authorize_url{"https://github.com/login/oauth/authorize"};
+    std::string github_token_host{"github.com"};
+    std::uint16_t github_token_port{443};
+    std::string github_token_path{"/login/oauth/access_token"};
+    std::string github_user_host{"api.github.com"};
+    std::uint16_t github_user_port{443};
+    std::string github_user_path{"/user"};
+    std::string github_ca_file;
   };
 
   Config load_config(const std::filesystem::path &path);
@@ -32,6 +49,7 @@ namespace registry
   {
   public:
     explicit Registry(Config config);
+    ~Registry();
     void register_routes(rix::App &app);
     const Config &config() const noexcept { return config_; }
   private:
@@ -39,6 +57,11 @@ namespace registry
     rix::Response publish(rix::Request &request);
     rix::Response metadata(const rix::Request &request);
     rix::Response object(const rix::Request &request);
+    rix::Response catalog(const rix::Request &request);
+    rix::Response catalog_package(const rix::Request &request);
+    rix::Response catalog_version(const rix::Request &request);
+    rix::Response attributed_object(const rix::Request &request);
+    void reconcile_catalog();
     void load_state();
     void publish_snapshot();
     void write_immutable(const std::filesystem::path &relative, std::string_view data);
@@ -55,5 +78,7 @@ namespace registry
     std::string snapshot_id_;
     bool storage_healthy_{true};
     std::mutex mutex_;
+    std::unique_ptr<Database> database_;
+    std::unique_ptr<Platform> platform_;
   };
 }

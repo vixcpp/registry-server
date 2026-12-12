@@ -62,7 +62,8 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         command.chmod(0o755)
     env["PATH"] = str(blocked_tools) + ":" + env["PATH"]
     run(["vix", "build", "registry_server", "-r"], ROOT, env)
-    candidates = list((ROOT / ".vix/build").glob("*/backend/registry_server"))
+    candidates = sorted((ROOT / ".vix/build").glob("*/backend/registry_server"),
+                        key=lambda path: path.stat().st_mtime_ns, reverse=True)
     assert candidates, "Registry executable was not built"
     deployment = base / "deployment"
     deployment.mkdir()
@@ -156,6 +157,21 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         assert not (data_root / "metadata/v1/registries/vix/head.toml").exists()
         published = run(["vix", "publish"], publisher, env)
         assert "Published acme/answer@1.0.0" in published.stdout
+        catalog_status, catalog_body = request(endpoint + "/api/v1/catalog", cert)
+        assert catalog_status == 200, (catalog_status, catalog_body)
+        catalog = json.loads(catalog_body)
+        assert catalog["total"] == 1 and catalog["packages"][0]["identity"] == "acme/answer"
+        details_status, details_body = request(endpoint + "/api/v1/catalog/acme/answer", cert)
+        assert details_status == 200
+        details = json.loads(details_body)
+        assert details["latest_version"] == "1.0.0" and details["downloads"] == 0
+        version_status, version_body = request(endpoint + "/api/v1/catalog/acme/answer/versions/1.0.0", cert)
+        assert version_status == 200 and json.loads(version_body)["version"] == "1.0.0"
+        download_status, download_body = request(
+            endpoint + "/api/v1/catalog/acme/answer/versions/1.0.0/download", cert)
+        assert download_status == 200 and download_body.startswith(b"VIX-PACKAGE-CONTENT-v1")
+        details_status, details_body = request(endpoint + "/api/v1/catalog/acme/answer", cert)
+        assert details_status == 200 and json.loads(details_body)["downloads"] == 1
         retry = run(["vix", "publish"], publisher, env)
         assert "Up to date acme/answer@1.0.0" in retry.stdout
         wrong = dict(env, VIX_TEST_TOKEN="wrong-token")

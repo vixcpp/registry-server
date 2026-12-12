@@ -1,7 +1,7 @@
 #include <registry/Registry.hpp>
+#include <registry/Platform.hpp>
 
 #include <toml.hpp>
-#include <openssl/crypto.h>
 #include <openssl/evp.h>
 
 #include <algorithm>
@@ -99,10 +99,6 @@ namespace registry
       rix::Response response;
       return response.status(code).json("status", value);
     }
-    bool token_equal(std::string_view a, std::string_view b)
-    {
-      return a.size() == b.size() && CRYPTO_memcmp(a.data(), b.data(), a.size()) == 0;
-    }
     bool version_less(const Release &a, const Release &b)
     {
       auto split = [](std::string_view version)
@@ -123,6 +119,21 @@ namespace registry
       if ((ap == a.version.npos) != (bp == b.version.npos)) return ap != a.version.npos;
       return a.version.substr(ap == a.version.npos ? a.version.size() : ap + 1) <
              b.version.substr(bp == b.version.npos ? b.version.size() : bp + 1);
+    }
+    bool valid_origin(std::string_view value)
+    {
+      if (!value.starts_with("https://")) return false;
+      value.remove_prefix(8);
+      return !value.empty() && value.find_first_of("/?#@\\\r\n") == value.npos &&
+             value.find(' ') == value.npos;
+    }
+    std::string env_secret(const toml::table &table, std::string_view key)
+    {
+      auto variable = table[key].value<std::string>();
+      if (!variable || variable->empty()) return {};
+      auto *value = std::getenv(variable->c_str());
+      if (!value || !*value) throw std::invalid_argument("configured GitHub credential environment variable is missing");
+      return value;
     }
   }
 
@@ -154,18 +165,63 @@ namespace registry
         throw std::invalid_argument("publication limit must be 1 KiB..32 MiB");
       config.maximum_publication_bytes = static_cast<std::size_t>(*limit);
     }
-    auto *tokens = doc["publisher-token-env"].as_table();
-    if (!tokens || tokens->empty()) throw std::invalid_argument("publisher tokens are required");
-    for (const auto &[publisher, node] : *tokens)
+    if (auto *tokens = doc["publisher-token-env"].as_table())
+      for (const auto &[publisher, node] : *tokens)
+      {
+        auto variable = node.value<std::string>();
+        if (!valid_name(publisher.str()) || !variable || variable->empty())
+          throw std::invalid_argument("invalid publisher token mapping");
+        auto *token = std::getenv(variable->c_str());
+        if (!token || !*token || std::string_view(token).find_first_of("\r\n") != std::string_view::npos)
+          throw std::invalid_argument("publisher token environment variable is missing or malformed");
+        config.publisher_tokens.emplace(publisher.str(), token);
+      }
+    config.api_origin = "https://localhost:" + std::to_string(config.port);
+    if (auto *web = doc["web"].as_table())
     {
-      auto variable = node.value<std::string>();
-      if (!valid_name(publisher.str()) || !variable || variable->empty())
-        throw std::invalid_argument("invalid publisher token mapping");
-      auto *token = std::getenv(variable->c_str());
-      if (!token || !*token || std::string_view(token).find_first_of("\r\n") != std::string_view::npos)
-        throw std::invalid_argument("publisher token environment variable is missing or malformed");
-      config.publisher_tokens.emplace(publisher.str(), token);
+      if (auto value = (*web)["public-origin"].value<std::string>()) config.public_origin = *value;
+      if (auto value = (*web)["api-origin"].value<std::string>()) config.api_origin = *value;
+      if (auto value = (*web)["development"].value<bool>()) config.development = *value;
+      if (auto value = (*web)["administrator-github-id"].value<std::int64_t>())
+      {
+        if (*value <= 0) throw std::invalid_argument("administrator GitHub ID must be positive");
+        config.administrator_github_id = static_cast<std::uint64_t>(*value);
+      }
+      config.github_client_id = env_secret(*web, "github-client-id-env");
+      config.github_client_secret = env_secret(*web, "github-client-secret-env");
+      if (config.github_client_id.empty() != config.github_client_secret.empty())
+        throw std::invalid_argument("GitHub client ID and secret must both be configured");
+      if (config.development)
+      {
+        if (auto value = (*web)["github-authorize-url"].value<std::string>())
+          config.github_authorize_url = *value;
+        if (auto value = (*web)["github-token-host"].value<std::string>())
+          config.github_token_host = *value;
+        if (auto value = (*web)["github-token-port"].value<std::int64_t>())
+        {
+          if (*value <= 0 || *value > 65535) throw std::invalid_argument("invalid GitHub token port");
+          config.github_token_port = static_cast<std::uint16_t>(*value);
+        }
+        if (auto value = (*web)["github-token-path"].value<std::string>())
+          config.github_token_path = *value;
+        if (auto value = (*web)["github-user-host"].value<std::string>())
+          config.github_user_host = *value;
+        if (auto value = (*web)["github-user-port"].value<std::int64_t>())
+        {
+          if (*value <= 0 || *value > 65535) throw std::invalid_argument("invalid GitHub user port");
+          config.github_user_port = static_cast<std::uint16_t>(*value);
+        }
+        if (auto value = (*web)["github-user-path"].value<std::string>())
+          config.github_user_path = *value;
+        if (auto value = (*web)["github-ca-file"].value<std::string>())
+          config.github_ca_file = *value;
+      }
+      else if ((*web)["github-authorize-url"] || (*web)["github-token-host"] ||
+               (*web)["github-user-host"] || (*web)["github-ca-file"])
+        throw std::invalid_argument("GitHub endpoint overrides require development mode");
     }
+    if (!valid_origin(config.public_origin) || !valid_origin(config.api_origin))
+      throw std::invalid_argument("Registry web origins must be exact HTTPS origins");
     return config;
   }
 
@@ -191,7 +247,11 @@ namespace registry
     if (bytes.size() != signing_key_.size()) throw std::runtime_error("Ed25519 signing key must be 32 raw bytes");
     std::copy(bytes.begin(), bytes.end(), signing_key_.begin());
     load_state();
+    database_ = std::make_unique<Database>(config_.root / "platform.sqlite");
+    reconcile_catalog();
+    platform_ = std::make_unique<Platform>(config_, *database_);
   }
+  Registry::~Registry() = default;
 
   fs::path Registry::object_path(std::string_view digest) const
   { return fs::path("objects/sha256") / std::string(digest.substr(7, 2)) / std::string(digest.substr(9)); }
@@ -368,6 +428,9 @@ namespace registry
 
   rix::Response Registry::publish(rix::Request &request)
   {
+    const auto authorization = request.header("Authorization");
+    if (!authorization.starts_with("Bearer ") || authorization.size() <= 7)
+      return status(401, "unauthorized");
     std::string body;
     body.reserve(std::min(config_.maximum_publication_bytes, std::size_t{65536}));
     std::array<std::byte, 16384> buffer{};
@@ -396,8 +459,9 @@ namespace registry
       auto contract = value.at("contract_toml").get<std::string>();
       if (registry_id != config_.registry_id || !valid_name(publisher) || !valid_name(package) ||
           !valid_version(version) || !valid_digest(content_id)) return status(422, "invalid_package");
-      auto *authorized = request.context("publisher");
-      if (!authorized || *authorized != publisher) return status(401, "unauthorized");
+      if (!platform_->authorize_publication(authorization.substr(7), publisher,
+                                            package, version, content_id))
+        return status(401, "unauthorized");
       auto parsed = toml::parse(contract);
       auto *identity = parsed["package"].as_table();
       if (!identity || string_at(*identity, "source") != "registry" ||
@@ -445,6 +509,13 @@ namespace registry
         catch (...) { storage_healthy_ = false; }
         return status(500, "registry_error");
       }
+      try
+      {
+        database_->execute("INSERT OR IGNORE INTO release_catalog "
+            "(publisher,package,version,content_id,published_at) VALUES (?,?,?,?,strftime('%s','now'))",
+            {publisher, package, version, content_id});
+      }
+      catch (const std::exception &) { /* Signed publication is already committed; reconcile on restart. */ }
       return status(201, "accepted");
     }
     catch (const std::invalid_argument &) { return status(422, "invalid_package"); }
@@ -501,23 +572,43 @@ namespace registry
   }
   void Registry::register_routes(rix::App &app)
   {
+    app.use([this](rix::Request &request, rix::Next &next)
+    {
+      auto response = next();
+      if (request.header("Origin") == config_.public_origin)
+        response.header("Access-Control-Allow-Origin", config_.public_origin)
+            .header("Access-Control-Allow-Credentials", "true")
+            .header("Vary", "Origin");
+      return response;
+    });
+    const auto preflight = [this](const rix::Request &request)
+    {
+      if (request.header("Origin") != config_.public_origin)
+        return status(403, "forbidden");
+      rix::Response response;
+      return response.no_content()
+          .header("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+          .header("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token")
+          .header("Access-Control-Max-Age", "600");
+    };
+    for (auto path : {"/api/v1/me", "/api/v1/logout", "/api/v1/publishers",
+                      "/api/v1/publishers/{name}", "/api/v1/publishers/{name}/members",
+                      "/api/v1/publishers/{name}/members/{id}",
+                      "/api/v1/publishers/{name}/invitations", "/api/v1/invitations",
+                      "/api/v1/invitations/{id}/accept", "/api/v1/tokens",
+                      "/api/v1/tokens/{id}", "/api/v1/authorizations/{code}",
+                      "/api/v1/authorizations/{code}/approve",
+                      "/api/v1/authorizations/{code}/deny", "/api/v1/catalog",
+                      "/api/v1/catalog/{publisher}/{package}",
+                      "/api/v1/catalog/{publisher}/{package}/versions/{version}"})
+      app.options(path, preflight);
     auto guarded_metadata = [this](const rix::Request &request)
     {
       try { return metadata(request); }
       catch (const std::exception &) { return status(500, "registry_error"); }
     };
     app.get("/health", [] { return rix::json("status", "ok"); });
-    app.stream_post("/packages", [this](rix::Request &request) { return publish(request); },
-      [this](rix::Request &request, rix::Next &next)
-      {
-        auto authorization = request.header("Authorization");
-        if (!authorization.starts_with("Bearer ")) return status(401, "unauthorized");
-        auto token = authorization.substr(7);
-        for (const auto &[publisher, configured] : config_.publisher_tokens)
-          if (token_equal(token, configured))
-          { request.set("publisher", publisher); return next(); }
-        return status(401, "unauthorized");
-      });
+    app.stream_post("/packages", [this](rix::Request &request) { return publish(request); });
     app.get("/metadata/v1/registries/{registry}/head.toml",
       guarded_metadata);
     app.get("/metadata/v1/registries/{registry}/snapshots/{sequence}/sha256/{digest}/snapshot.toml",
@@ -530,5 +621,13 @@ namespace registry
         try { return object(request); }
         catch (const std::exception &) { return status(500, "registry_error"); }
       });
+    app.get("/api/v1/catalog", [this](const rix::Request &request) { return catalog(request); });
+    app.get("/api/v1/catalog/{publisher}/{package}",
+      [this](const rix::Request &request) { return catalog_package(request); });
+    app.get("/api/v1/catalog/{publisher}/{package}/versions/{version}",
+      [this](const rix::Request &request) { return catalog_version(request); });
+    app.get("/api/v1/catalog/{publisher}/{package}/versions/{version}/download",
+      [this](const rix::Request &request) { return attributed_object(request); });
+    platform_->register_routes(app);
   }
 }
