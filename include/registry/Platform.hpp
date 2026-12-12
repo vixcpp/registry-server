@@ -21,6 +21,8 @@ namespace registry
     bool authorize_publication(std::string_view token, std::string_view publisher,
                                std::string_view package, std::string_view version,
                                std::string_view content_id, bool consume = true);
+    std::optional<std::int64_t> authorize_lifecycle(const rix::Request &request,
+      std::string_view publisher, bool administrator_only);
   private:
     struct Account
     {

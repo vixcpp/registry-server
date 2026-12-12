@@ -63,21 +63,30 @@ namespace registry
                            const Database::Rows &downloads)
     {
       rix::Json item = {{"version", release.version}, {"content_id", release.content_id},
+                        {"state", release.state}, {"reason", release.reason.empty() ? rix::Json(nullptr) : rix::Json(release.reason)},
                         {"published_at", nullptr}, {"downloads", 0},
                         {"description", nullptr}, {"readme", nullptr},
-                        {"license_text", nullptr},
+                        {"license_text", nullptr}, {"license", nullptr},
+                        {"repository", nullptr}, {"homepage", nullptr},
+                        {"keywords", rix::Json::array()},
                         {"dependencies", rix::Json::array()}};
       if (!catalog.empty() && catalog[0].size() > 0 && catalog[0][0])
         item["published_at"] = std::stoll(*catalog[0][0]);
       if (!catalog.empty() && catalog[0].size() >= 4)
       {
-        for (std::size_t i = 1; i < 4; ++i)
+        for (std::size_t i = 2; i < 4; ++i)
           if (catalog[0][i] && !catalog[0][i]->empty())
-            item[i == 1 ? "description" : i == 2 ? "readme" : "license_text"] = *catalog[0][i];
+            item[i == 2 ? "readme" : "license_text"] = *catalog[0][i];
       }
       if (!downloads.empty() && !downloads[0].empty() && downloads[0][0])
         item["downloads"] = std::stoull(*downloads[0][0]);
       auto document = toml::parse(release.contract);
+      const auto &package = *document["package"].as_table();
+      for (auto key : {"description", "license", "repository", "homepage"})
+        if (auto value = package[key].value<std::string>()) item[key] = *value;
+      if (auto *keywords = package["keywords"].as_array())
+        for (const auto &keyword : *keywords)
+          if (auto value = keyword.value<std::string>()) item["keywords"].push_back(*value);
       if (auto *dependencies = document["packages"].as_array())
         for (const auto &node : *dependencies)
         {
@@ -165,22 +174,47 @@ namespace registry
         if (hidden(*database_, key.first, key.second)) continue;
         if (!publisher_filter.empty() && key.first != publisher_filter) continue;
         auto identity = key.first + "/" + key.second;
-        auto latest = releases.back();
+        auto eligible = std::find_if(releases.rbegin(), releases.rend(), [](const Release &release)
+        { return release.state != "yanked" && release.state != "revoked"; });
+        const auto &latest = eligible == releases.rend() ? releases.back() : *eligible;
         auto stamp = database_->query("SELECT published_at,description FROM release_catalog "
             "WHERE publisher=? AND package=? AND version=?", {key.first, key.second, latest.version});
-        if (!query.empty() && identity.find(query) == std::string::npos &&
-            (stamp.empty() || !stamp[0][1] || stamp[0][1]->find(query) == std::string::npos)) continue;
+        auto latest_metadata = toml::parse(latest.contract);
+        const auto &package_metadata = *latest_metadata["package"].as_table();
+        auto declared_description = package_metadata["description"].value<std::string>();
+        bool matches = identity.find(query) != std::string::npos ||
+          (declared_description && declared_description->find(query) != std::string::npos);
+        if (!matches)
+          if (auto *keywords = package_metadata["keywords"].as_array())
+            for (const auto &keyword : *keywords)
+              if (auto value = keyword.value<std::string>(); value && value->find(query) != std::string::npos)
+                { matches = true; break; }
+        if (!query.empty() && !matches)
+          for (const auto &release : releases)
+          {
+            auto document = toml::parse(release.contract);
+            const auto &metadata = *document["package"].as_table();
+            if (auto description = metadata["description"].value<std::string>();
+                description && description->find(query) != std::string::npos)
+              { matches = true; break; }
+            if (auto *keywords = metadata["keywords"].as_array())
+              for (const auto &keyword : *keywords)
+                if (auto value = keyword.value<std::string>(); value && value->find(query) != std::string::npos)
+                  { matches = true; break; }
+            if (matches) break;
+          }
+        if (!query.empty() && !matches) continue;
         auto totals = database_->query("SELECT COALESCE(SUM(count),0), "
             "COALESCE(SUM(CASE WHEN day >= CAST(strftime('%s','now') AS INTEGER)/86400-6 THEN count END),0), "
             "COALESCE(SUM(CASE WHEN day >= CAST(strftime('%s','now') AS INTEGER)/86400-29 THEN count END),0) "
             "FROM download_days WHERE publisher=? AND package=?", {key.first, key.second});
         rix::Json row = {{"publisher", key.first}, {"name", key.second},
                          {"identity", identity}, {"latest_version", latest.version},
+                         {"latest_state", latest.state},
                          {"description", nullptr}, {"published_at", nullptr},
                          {"downloads", 0}, {"downloads_7d", 0}, {"downloads_30d", 0}};
         if (!stamp.empty() && stamp[0][0]) row["published_at"] = std::stoll(*stamp[0][0]);
-        if (!stamp.empty() && stamp[0][1] && !stamp[0][1]->empty())
-          row["description"] = *stamp[0][1];
+        if (declared_description) row["description"] = *declared_description;
         if (!totals.empty() && totals[0].size() == 3)
         {
           row["downloads"] = std::stoull(totals[0][0].value_or("0"));
@@ -302,22 +336,32 @@ namespace registry
           "COALESCE(SUM(CASE WHEN day >= CAST(strftime('%s','now') AS INTEGER)/86400-29 THEN count END),0) "
           "FROM download_days WHERE publisher=? AND package=?", {publisher, package});
       auto owner = database_->query("SELECT kind,description FROM publishers WHERE name=?", {publisher});
+      auto eligible = std::find_if(found->second.rbegin(), found->second.rend(), [](const Release &release)
+      { return release.state != "yanked" && release.state != "revoked"; });
+      const auto &latest = eligible == found->second.rend() ? found->second.back() : *eligible;
       auto content = database_->query("SELECT description,readme,license_text FROM release_catalog "
           "WHERE publisher=? AND package=? AND version=?",
-          {publisher, package, found->second.back().version});
+          {publisher, package, latest.version});
       rix::Json result = {{"publisher", publisher}, {"name", package},
-          {"identity", publisher + "/" + package}, {"latest_version", found->second.back().version},
+          {"identity", publisher + "/" + package}, {"latest_version", latest.version},
           {"description", nullptr}, {"readme", nullptr}, {"license", nullptr},
-          {"repository", nullptr}, {"versions", versions}, {"download_history", days},
+          {"repository", nullptr}, {"homepage", nullptr}, {"keywords", rix::Json::array()},
+          {"versions", versions}, {"download_history", days},
           {"downloads", std::stoull(totals[0][0].value_or("0"))},
           {"downloads_7d", std::stoull(totals[0][1].value_or("0"))},
           {"downloads_30d", std::stoull(totals[0][2].value_or("0"))}};
       if (!content.empty())
       {
-        if (content[0][0] && !content[0][0]->empty()) result["description"] = *content[0][0];
         if (content[0][1] && !content[0][1]->empty()) result["readme"] = *content[0][1];
         if (content[0][2] && !content[0][2]->empty()) result["license_text"] = *content[0][2];
       }
+      if (!versions.empty())
+        for (auto key : {"description", "license", "repository", "homepage", "keywords"})
+        {
+          auto selected = std::find_if(versions.begin(), versions.end(), [&](const rix::Json &version)
+          { return version["version"] == latest.version; });
+          if (selected != versions.end()) result[key] = (*selected)[key];
+        }
       if (!owner.empty())
         result["publisher_profile"] = {{"kind", owner[0][0].value_or("")},
                                        {"description", owner[0][1].value_or("")}};
@@ -368,6 +412,7 @@ namespace registry
       auto release = std::find_if(found->second.begin(), found->second.end(),
           [&](const Release &item) { return item.version == version; });
       if (release == found->second.end()) return failure(404, "not_found");
+      if (release->state == "revoked") return failure(410, "version_revoked");
       auto path = config_.root / object_path(release->content_id);
       if (!std::filesystem::is_regular_file(path) ||
           sha256_file_id(path) != release->content_id)

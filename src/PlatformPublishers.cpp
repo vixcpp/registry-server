@@ -17,6 +17,18 @@ namespace registry
     return rows.empty() ? "" : detail::text(rows[0][0]);
   }
 
+  std::optional<std::int64_t> Platform::authorize_lifecycle(const rix::Request &request,
+      std::string_view publisher, bool administrator_only)
+  {
+    auto actor = account(request);
+    if (!actor || !csrf_valid(request, *actor)) return std::nullopt;
+    if (actor->administrator) return actor->id;
+    if (administrator_only) return std::nullopt;
+    const auto membership = role(actor->id, publisher);
+    if (membership != "owner" && membership != "maintainer") return std::nullopt;
+    return actor->id;
+  }
+
   void Platform::register_publisher_routes(rix::App &app)
   {
     app.get("/api/v1/publishers", [this](const rix::Request &request)

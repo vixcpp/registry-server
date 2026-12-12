@@ -1,5 +1,6 @@
 #include <registry/Registry.hpp>
 #include <registry/Platform.hpp>
+#include "PlatformUtil.hpp"
 
 #include <toml.hpp>
 #include <openssl/evp.h>
@@ -31,6 +32,86 @@ namespace registry
       std::string value{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
       if (input.bad()) throw std::runtime_error("cannot read Registry state");
       return value;
+    }
+    std::string string_at(const toml::table &table, std::string_view name);
+    std::uint64_t sequence_at(const toml::table &table, std::string_view name);
+    std::string decode_hex(std::string_view value)
+    {
+      if (value.size() % 2) throw std::invalid_argument("invalid hexadecimal key material");
+      std::string result;
+      result.reserve(value.size() / 2);
+      auto digit = [](char ch) -> int
+      {
+        if (ch >= '0' && ch <= '9') return ch - '0';
+        if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+        return -1;
+      };
+      for (std::size_t i = 0; i < value.size(); i += 2)
+      {
+        auto first = digit(value[i]), second = digit(value[i + 1]);
+        if (first < 0 || second < 0) throw std::invalid_argument("invalid hexadecimal key material");
+        result.push_back(static_cast<char>((first << 4) | second));
+      }
+      return result;
+    }
+    bool verify_ed25519(std::string_view public_key, std::string_view signature_hex,
+      std::string_view payload)
+    {
+      auto signature = decode_hex(signature_hex);
+      if (public_key.size() != 32 || signature.size() != 64) return false;
+      auto *key = EVP_PKEY_new_raw_public_key(EVP_PKEY_ED25519, nullptr,
+        reinterpret_cast<const unsigned char *>(public_key.data()), public_key.size());
+      auto *context = EVP_MD_CTX_new();
+      const bool okay = key && context && EVP_DigestVerifyInit(context, nullptr, nullptr, nullptr, key) == 1 &&
+        EVP_DigestVerify(context, reinterpret_cast<const unsigned char *>(signature.data()), signature.size(),
+          reinterpret_cast<const unsigned char *>(payload.data()), payload.size()) == 1;
+      EVP_MD_CTX_free(context);
+      EVP_PKEY_free(key);
+      return okay;
+    }
+    struct TrustManifest
+    {
+      std::uint64_t generation{};
+      std::string active;
+      std::map<std::string, std::string> keys;
+    };
+    TrustManifest verify_trust_manifest(std::string_view bytes, const Config &config)
+    {
+      if (bytes.size() > 16384) throw std::invalid_argument("trust manifest exceeds 16 KiB");
+      auto document = toml::parse(bytes);
+      for (const auto &[name, node] : document)
+        if (name != "format" && name != "registry-id" && name != "authority-id" &&
+            name != "generation" && name != "active-key-id" && name != "signature" && name != "keys")
+          throw std::invalid_argument("trust manifest contains an unknown field");
+      if (sequence_at(document, "format") != 1 || string_at(document, "registry-id") != config.registry_id ||
+          string_at(document, "authority-id") != config.authority_id)
+        throw std::invalid_argument("trust manifest identity mismatch");
+      TrustManifest result;
+      result.generation = sequence_at(document, "generation");
+      result.active = string_at(document, "active-key-id");
+      if (!result.generation || !valid_name(result.active)) throw std::invalid_argument("invalid trust generation or active key");
+      auto *entries = document["keys"].as_array();
+      if (!entries || entries->empty() || entries->size() > 32)
+        throw std::invalid_argument("trust manifest requires 1..32 signing keys");
+      std::vector<std::pair<std::string, std::string>> canonical;
+      for (const auto &entry : *entries)
+      {
+        auto *table = entry.as_table();
+        if (!table || table->size() != 2) throw std::invalid_argument("invalid trust key entry");
+        auto id = string_at(*table, "id"), public_key = string_at(*table, "public-key");
+        if (!valid_name(id) || public_key.size() != 64 || decode_hex(public_key).size() != 32 ||
+            !result.keys.emplace(id, public_key).second)
+          throw std::invalid_argument("invalid or duplicate trust key");
+        canonical.emplace_back(id, public_key);
+      }
+      if (!std::is_sorted(canonical.begin(), canonical.end()) || !result.keys.contains(result.active))
+        throw std::invalid_argument("trust keys must be sorted and contain the active key");
+      auto recovery = read_file(config.recovery_public_key);
+      auto signature = string_at(document, "signature");
+      if (!verify_ed25519(recovery, signature,
+          trust_payload(config.registry_id, config.authority_id, result.generation, result.active, canonical)))
+        throw std::invalid_argument("recovery signature is invalid");
+      return result;
     }
     void sync_directory(const fs::path &path)
     {
@@ -154,6 +235,12 @@ namespace registry
     };
     config.root = resolve("data-root");
     config.private_key = resolve("signing-key-file");
+    if (auto manifest = doc["trust-manifest-file"].value<std::string>())
+      config.trust_manifest = fs::path(*manifest).is_absolute() ? fs::path(*manifest) : fs::absolute(path.parent_path() / *manifest);
+    if (auto recovery = doc["recovery-public-key-file"].value<std::string>())
+      config.recovery_public_key = fs::path(*recovery).is_absolute() ? fs::path(*recovery) : fs::absolute(path.parent_path() / *recovery);
+    if (config.trust_manifest.empty() != config.recovery_public_key.empty())
+      throw std::invalid_argument("trust manifest and recovery public key must be configured together");
     config.certificate = resolve("tls-certificate-file");
     config.tls_key = resolve("tls-private-key-file");
     auto port = sequence_at(doc, "port");
@@ -282,7 +369,37 @@ namespace registry
     auto bytes = read_file(config_.private_key);
     if (bytes.size() != signing_key_.size()) throw std::runtime_error("Ed25519 signing key must be 32 raw bytes");
     std::copy(bytes.begin(), bytes.end(), signing_key_.begin());
+    if (!config_.trust_manifest.empty())
+    {
+      trust_manifest_bytes_ = read_file(config_.trust_manifest);
+      auto trust = verify_trust_manifest(trust_manifest_bytes_, config_);
+      trust_generation_ = trust.generation;
+      trust_keys_ = std::move(trust.keys);
+      if (trust.active != config_.key_id)
+        throw std::runtime_error("configured signing key is not active in the recovery-signed trust manifest");
+      auto *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+        signing_key_.data(), signing_key_.size());
+      std::array<unsigned char, 32> public_key{};
+      std::size_t length = public_key.size();
+      const bool matches = key && EVP_PKEY_get_raw_public_key(key, public_key.data(), &length) == 1 &&
+        length == public_key.size() &&
+        hex({reinterpret_cast<const char *>(public_key.data()), public_key.size()}) == trust_keys_.at(config_.key_id);
+      EVP_PKEY_free(key);
+      if (!matches) throw std::runtime_error("active signing key does not match recovery-signed public key");
+      write_immutable(fs::path("metadata/v1/registries") / config_.registry_id / "trust" /
+        (std::to_string(trust_generation_) + ".toml"), trust_manifest_bytes_);
+    }
     load_state();
+    if (sequence_ && trust_generation_)
+    {
+      auto head = toml::parse(read_relative(fs::path("metadata/v1/registries") / config_.registry_id / "head.toml"));
+      if (sequence_at(head, "format") == 2 &&
+          sequence_at(head, "trust-generation") == trust_generation_ &&
+          string_at(head, "key-id") != config_.key_id)
+        throw std::runtime_error("same trust generation cannot replace its active signing key");
+      if (sequence_at(head, "format") != 2 || sequence_at(head, "trust-generation") < trust_generation_)
+        publish_snapshot();
+    }
     database_ = std::make_unique<Database>(config_.root / "platform.sqlite");
     reconcile_catalog();
     platform_ = std::make_unique<Platform>(config_, *database_);
@@ -388,14 +505,20 @@ namespace registry
         content += "\n[[releases]]\nversion = " + toml_quote(release.version) +
                    "\ncontent-id = " + toml_quote(release.content_id) +
                    "\ncontract = " + toml_quote(release.contract) + "\n";
+        if (release.state != "published")
+          content += "state = " + toml_quote(release.state) + "\nreason = " + toml_quote(release.reason) + "\n";
       }
       write_immutable(base / "publishers" / key.first / "packages" / (key.second + ".toml"), content);
     }
-    auto payload = head_payload(config_.registry_id, next, snapshot, config_.authority_id, config_.key_id);
-    auto head = "format = 1\nregistry-id = " + toml_quote(config_.registry_id) +
+    auto payload = trust_generation_ ? rotated_head_payload(config_.registry_id, next, snapshot,
+        config_.authority_id, config_.key_id, trust_generation_) :
+        head_payload(config_.registry_id, next, snapshot, config_.authority_id, config_.key_id);
+    auto head = "format = " + std::to_string(trust_generation_ ? 2 : 1) + "\nregistry-id = " + toml_quote(config_.registry_id) +
         "\nsequence = " + std::to_string(next) + "\nsnapshot-digest = " + toml_quote(snapshot) +
         "\nauthority-id = " + toml_quote(config_.authority_id) + "\nkey-id = " +
-        toml_quote(config_.key_id) + "\nsignature = " + toml_quote(sign(payload)) + "\n";
+        toml_quote(config_.key_id) + "\n";
+    if (trust_generation_) head += "trust-generation = " + std::to_string(trust_generation_) + "\n";
+    head += "signature = " + toml_quote(sign(payload)) + "\n";
     replace_head(head);
     sequence_ = next;
     snapshot_id_ = snapshot;
@@ -409,11 +532,22 @@ namespace registry
     auto registry = string_at(head, "registry-id"), authority = string_at(head, "authority-id");
     auto key = string_at(head, "key-id"), digest = string_at(head, "snapshot-digest");
     auto sequence = sequence_at(head, "sequence");
+    const auto format = sequence_at(head, "format");
+    const auto old_generation = format == 2 ? sequence_at(head, "trust-generation") : 0;
     if (registry != config_.registry_id || authority != config_.authority_id ||
-        key != config_.key_id || !valid_digest(digest) || !sequence)
+        !valid_digest(digest) || !sequence || (format != 1 && format != 2) ||
+        (format == 2 && (!trust_generation_ || !old_generation || old_generation > trust_generation_)))
       throw std::runtime_error("Registry head identity or sequence is invalid");
-    auto expected_signature = sign(head_payload(registry, sequence, digest, authority, key));
-    if (expected_signature != string_at(head, "signature"))
+    const auto payload = format == 2 ? rotated_head_payload(registry, sequence, digest,
+        authority, key, old_generation) : head_payload(registry, sequence, digest, authority, key);
+    const auto signature = string_at(head, "signature");
+    if (trust_generation_)
+    {
+      auto known = trust_keys_.find(key);
+      if (known == trust_keys_.end() || !verify_ed25519(decode_hex(known->second), signature, payload))
+        throw std::runtime_error("Registry head signature does not match a recovery-authorized key");
+    }
+    else if (key != config_.key_id || sign(payload) != signature)
       throw std::runtime_error("Registry head signature is invalid for configured key");
     auto base = snapshot_base(sequence, digest);
     auto manifest = toml::parse(read_relative(base / "snapshot.toml"));
@@ -444,6 +578,13 @@ namespace registry
         auto *record = item.as_table();
         if (!record) throw std::runtime_error("Registry release is invalid");
         Release release{string_at(*record, "version"), string_at(*record, "content-id"), string_at(*record, "contract")};
+        if (auto state = (*record)["state"].value<std::string>())
+        {
+          release.state = *state;
+          release.reason = string_at(*record, "reason");
+        }
+        else if ((*record)["reason"])
+          throw std::runtime_error("Registry release reason has no lifecycle state");
         if (!valid_version(release.version) || !valid_digest(release.content_id) ||
             sha256_id(read_relative(object_path(release.content_id))) != release.content_id)
           throw std::runtime_error("Registry release content is invalid");
@@ -595,6 +736,63 @@ namespace registry
     catch (const std::exception &) { return status(500, "registry_error"); }
   }
 
+  rix::Response Registry::lifecycle(const rix::Request &request)
+  {
+    const auto publisher = std::string(request.param("publisher"));
+    const auto package = std::string(request.param("package"));
+    const auto version = std::string(request.param("version"));
+    if (!valid_name(publisher) || !valid_name(package) || !valid_version(version))
+      return status(404, "not_found");
+    const auto body = request.json_body();
+    if (!body || !body->is_object() || !body->contains("state") || !(*body)["state"].is_string() ||
+        !body->contains("reason") || !(*body)["reason"].is_string())
+      return status(400, "invalid_lifecycle");
+    const auto state = (*body)["state"].get<std::string>();
+    const auto reason = (*body)["reason"].get<std::string>();
+    if ((state != "published" && state != "deprecated" && state != "yanked" && state != "revoked") ||
+        reason.empty() || reason.size() > 500 || reason.find_first_of("\r\n\0", 0, 3) != reason.npos)
+      return status(422, "invalid_lifecycle");
+    auto actor = platform_->authorize_lifecycle(request, publisher, state == "revoked");
+    if (!actor) return status(403, "lifecycle_forbidden");
+    std::lock_guard lock(mutex_);
+    if (!storage_healthy_) return status(500, "registry_error");
+    auto found = releases_.find({publisher, package});
+    if (found == releases_.end()) return status(404, "not_found");
+    auto release = std::find_if(found->second.begin(), found->second.end(), [&](const Release &value)
+      { return value.version == version; });
+    if (release == found->second.end()) return status(404, "not_found");
+    if (release->state == "revoked" && state != "revoked") return status(409, "revocation_is_terminal");
+    if (release->state == state && release->reason == (state == "published" ? std::string{} : reason))
+      return status(200, "unchanged");
+    const auto subject = publisher + "/" + package + "@" + version + ": " + reason;
+    try
+    {
+      database_->execute("INSERT INTO audit_events(at,actor_id,action,subject) VALUES(?,?,?,?)",
+          {std::to_string(detail::now()), std::to_string(*actor), "version.transition_requested." + state,
+           subject});
+    }
+    catch (...) { return status(500, "registry_error"); }
+    release->state = state;
+    release->reason = state == "published" ? "" : reason;
+    try { publish_snapshot(); }
+    catch (...)
+    {
+      releases_.clear(); sequence_ = 0; snapshot_id_.clear();
+      try { load_state(); } catch (...) { storage_healthy_ = false; }
+      return status(500, "registry_error");
+    }
+    try
+    {
+      database_->execute("INSERT INTO audit_events(at,actor_id,action,subject) VALUES(?,?,?,?)",
+          {std::to_string(detail::now()), std::to_string(*actor), "version." + state,
+           subject});
+    }
+    catch (...) { /* Actor and reason are durable in the intent record; the signed state is authoritative. */ }
+    rix::Response response;
+    return response.json({{"publisher", publisher}, {"package", package}, {"version", version},
+                          {"state", state}, {"reason", release->reason}});
+  }
+
   rix::Response Registry::metadata(const rix::Request &request)
   {
     if (request.param("registry") != config_.registry_id) return status(404, "not_found");
@@ -674,6 +872,7 @@ namespace registry
                       "/api/v1/catalog/publishers/{name}",
                       "/api/v1/catalog/{publisher}/{package}/versions/{version}"})
       app.options(path, preflight);
+    app.options("/api/v1/packages/{publisher}/{package}/versions/{version}/lifecycle", preflight);
     app.options("/api/v1/stats", preflight);
     app.options("/api/v1/sessions", preflight);
     app.options("/api/v1/sessions/{id}", preflight);
@@ -702,6 +901,14 @@ namespace registry
     app.stream_post("/packages", [this](rix::Request &request) { return publish(request); });
     app.get("/metadata/v1/registries/{registry}/head.toml",
       guarded_metadata);
+    app.get("/metadata/v1/registries/{registry}/trust.toml", [this](const rix::Request &request)
+    {
+      if (request.param("registry") != config_.registry_id || trust_manifest_bytes_.empty())
+        return status(404, "not_found");
+      rix::Response response;
+      return response.text(trust_manifest_bytes_).header("Content-Type", "application/toml")
+          .header("Cache-Control", "no-store");
+    });
     app.get("/metadata/v1/registries/{registry}/snapshots/{sequence}/sha256/{digest}/snapshot.toml",
       guarded_metadata);
     app.get("/metadata/v1/registries/{registry}/snapshots/{sequence}/sha256/{digest}/publishers/{publisher}/packages/{name}",
@@ -720,6 +927,8 @@ namespace registry
       [this](const rix::Request &request) { return catalog_package(request); });
     app.get("/api/v1/catalog/{publisher}/{package}/versions/{version}",
       [this](const rix::Request &request) { return catalog_version(request); });
+    app.put("/api/v1/packages/{publisher}/{package}/versions/{version}/lifecycle",
+      [this](const rix::Request &request) { return lifecycle(request); });
     app.get("/api/v1/catalog/{publisher}/{package}/versions/{version}/download",
       [this](const rix::Request &request) { return attributed_object(request); });
     platform_->register_routes(app);

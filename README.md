@@ -29,6 +29,7 @@ A publication verifies the package identity, embedded `vix.package.toml` semanti
 | GET | `/health`, `/ready` | Liveness and storage readiness |
 | POST | `/packages` | Bounded bearer-authenticated protocol-v1 publication |
 | GET | `/metadata/v1/registries/{id}/head.toml` | Signed authority head |
+| GET | `/metadata/v1/registries/{id}/trust.toml` | Recovery-signed signing-key manifest when configured |
 | GET | `/metadata/v1/registries/{id}/snapshots/{sequence}/sha256/{digest}/snapshot.toml` | Immutable snapshot |
 | GET | `/metadata/v1/registries/{id}/snapshots/{sequence}/sha256/{digest}/publishers/{publisher}/packages/{name}.toml` | Immutable release observation |
 | GET | `/objects/sha256/{prefix}/{digest}` | Protocol-v1 content address, retained for compatibility |
@@ -37,9 +38,10 @@ A publication verifies the package identity, embedded `vix.package.toml` semanti
 | GET | `/api/v1/catalog/{publisher}/{package}` | Package details, versions, README, dependencies and history |
 | GET | `/api/v1/catalog/{publisher}/{package}/versions/{version}` | Version details |
 | GET | `/api/v1/catalog/{publisher}/{package}/versions/{version}/download` | Attributed, verified artifact download |
+| PUT | `/api/v1/packages/{publisher}/{package}/versions/{version}/lifecycle` | Authorized signed lifecycle transition |
 | GET | `/api/v1/stats` | Registry-wide package, version, publisher and download totals |
 
-`GET /api/v1/catalog` accepts `q`, `publisher`, `page` and `sort=popular|recent|updated`. Page size is 20. Description is a bounded excerpt of a verified README when present; full README and license text are bounded to 64 KiB and 32 KiB. The current package contract has no source URL or SPDX license field, so those values are unavailable rather than inferred. Legacy releases without publication timestamps show an unknown date. Catalog visibility moderation never edits signed metadata.
+`GET /api/v1/catalog` accepts `q`, `publisher`, `page` and `sort=popular|recent|updated`. Page size is 20. Optional description, SPDX expression, repository, homepage and keywords come from the version's verified `vix.package.toml`; absent declarations remain absent. Search includes declared descriptions and keywords. README and license text are bounded to 64 KiB and 32 KiB. Legacy releases without publication timestamps show an unknown date. Catalog visibility moderation never edits signed metadata.
 
 A completed download is counted only after the attributed response finishes. Legacy digest requests, failed or incomplete transfers, metadata requests and local cache reuse do not count. Counts are per package and version, not unique users. A completed response proves transport completion, not later application consumption. Daily totals are durable in SQLite. Content shared by multiple references is attributed to the selected package-version route only.
 
@@ -51,10 +53,12 @@ GitHub is the only identity provider. `GET /auth/github/start` and `/auth/github
 
 `GET/POST /api/v1/tokens` and `DELETE /api/v1/tokens/{id}` manage expiring, scoped publication tokens. Raw values are shown once; only verification hashes are stored. `POST /api/v1/authorizations`, `POST /api/v1/authorizations/poll`, and `/api/v1/authorizations/{code}` approval/denial endpoints implement a ten-minute browser-assisted CLI grant. The user code is separate from the secret poll credential. A grant is bound to Registry, publisher, package, version and digest and can be consumed once.
 
-Administrative endpoints under `/api/v1/admin` require the configured administrator identity. They provide account suspension with session/token revocation, publisher suspension, discovery visibility controls and recent audit records. Hiding a package removes it from public catalog pages while preserving immutable signed metadata and digest addresses for existing lockfiles. It is **not** protocol-level revocation. The service has no silent content replacement or signed tombstone mechanism.
+Administrative endpoints under `/api/v1/admin` require the configured administrator identity. They provide account suspension with session/token revocation, discovery visibility controls and recent audit records. Hiding a package removes it from public catalog pages without changing cryptographic lifecycle. Publisher owners and maintainers may deprecate or yank a version; only administrators may revoke it. Each change includes a reason and updates the signed snapshot. Revocation is terminal and blocks acquisition once authenticated by the client. Package content remains immutable.
+
+An optional recovery-signed trust manifest authorizes the active Ed25519 signing key and its rotation. The recovery public key must be pinned separately by clients; the Registry signing key cannot authorize its own replacement. See the [internal transition contract](docs/engineering/protocol-transition-v2.md) for the exact format and rollback policy. Production signing and recovery keys are not present in this repository.
 
 ## Operating boundaries
 
-The initial service uses a single writer, SQLite WAL, a private local filesystem and bounded Rix server resources. Default publication JSON is at most 8 MiB (configurable up to 32 MiB), with publisher package, version and logical byte quotas. Download endpoints hash objects incrementally before streaming them; startup reconciliation still reads one bounded publication object at a time to extract metadata. OAuth and CLI authorization have local fixture validation only. The short-code throttle is process-local; distributed abuse control, multi-writer replication and key rotation are not implemented. The first release does not collect client IP addresses for download statistics.
+The initial service uses a single writer, SQLite WAL, a private local filesystem and bounded Rix server resources. Default publication JSON is at most 8 MiB (configurable up to 32 MiB), with publisher package, version and logical byte quotas. Download endpoints hash objects incrementally before streaming them; startup reconciliation still reads one bounded publication object at a time to extract metadata. OAuth and CLI authorization have local fixture validation only. The short-code throttle is process-local; distributed abuse control and multi-writer replication are not implemented. Signing-key rotation is locally validated with isolated test keys; live recovery is not qualified. The first release does not collect client IP addresses for download statistics.
 
 See [deployment preparation](deploy/README.md), the [configuration template](deploy/registry.production.toml.example) and the [engineering work record](docs/engineering/platform-work.md) for exact remaining steps and qualification boundaries.

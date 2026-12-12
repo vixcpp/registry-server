@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cctype>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <set>
 #include <stdexcept>
@@ -28,6 +29,90 @@ namespace registry
     }
     void number(std::string &out, std::string_view name, std::uint64_t value)
     { field(out, name, std::to_string(value)); }
+    bool valid_url(std::string_view value)
+    {
+      if (value.size() > 2048 || (!value.starts_with("https://") && !value.starts_with("http://"))) return false;
+      auto rest = value.substr(value.find("://") + 3);
+      auto host = rest.substr(0, rest.find_first_of("/?#"));
+      if (host.empty() || host.front() == '.' || host.back() == '.' || host.find("..") != host.npos ||
+          host.find('@') != host.npos) return false;
+      auto hostname = host;
+      if (hostname.front() == '[')
+      {
+        auto bracket = hostname.find(']');
+        if (bracket == hostname.npos || bracket < 2) return false;
+        hostname = hostname.substr(bracket + 1);
+        if (!hostname.empty() && hostname.front() != ':') return false;
+      }
+      else
+      {
+        auto colon = hostname.find(':');
+        if (colon != hostname.npos) hostname = hostname.substr(0, colon);
+        if (hostname.empty() || !std::all_of(hostname.begin(), hostname.end(), [](unsigned char c)
+            { return std::isalnum(c) || c == '.' || c == '-'; })) return false;
+      }
+      auto port_start = host.front() == '[' ? host.find(']') + 1 : hostname.size();
+      if (port_start < host.size())
+      {
+        auto port = host.substr(port_start);
+        if (port.empty() || port.front() != ':' || port.size() < 2 || port.size() > 6 ||
+            !std::all_of(port.begin() + 1, port.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }))
+          return false;
+        unsigned number = 0;
+        for (std::size_t i = 1; i < port.size(); ++i) number = number * 10 + static_cast<unsigned>(port[i] - '0');
+        if (number == 0 || number > 65535) return false;
+      }
+      for (unsigned char c : value)
+        if (c <= 0x20 || c == 0x7f || c == '\\' || c == '<' || c == '>') return false;
+      return true;
+    }
+    bool valid_spdx(std::string_view value)
+    {
+      if (value.empty() || value.size() > 256) return false;
+      std::size_t pos{};
+      auto spaces = [&] { while (pos < value.size() && value[pos] == ' ') ++pos; };
+      auto token = [&]() -> std::string_view
+      {
+        spaces(); auto start = pos;
+        while (pos < value.size() && value[pos] != ' ' && value[pos] != '(' && value[pos] != ')') ++pos;
+        return value.substr(start, pos - start);
+      };
+      auto identifier = [](std::string_view item)
+      {
+        if (item.empty() || item == "AND" || item == "OR" || item == "WITH") return false;
+        for (unsigned char c : item)
+          if (!(std::isalnum(c) || c == '-' || c == '.' || c == '+' || c == ':')) return false;
+        return std::isalnum(static_cast<unsigned char>(item.front())) != 0;
+      };
+      std::function<bool(unsigned)> expression;
+      expression = [&](unsigned depth) -> bool
+      {
+        if (depth > 16) return false;
+        auto term = [&]() -> bool
+        {
+          spaces();
+          if (pos < value.size() && value[pos] == '(')
+          {
+            ++pos; if (!expression(depth + 1)) return false;
+            spaces(); return pos < value.size() && value[pos++] == ')';
+          }
+          if (!identifier(token())) return false;
+          auto before = pos;
+          if (token() == "WITH") return identifier(token());
+          pos = before;
+          return true;
+        };
+        if (!term()) return false;
+        while (true)
+        {
+          auto before = pos; auto op = token();
+          if (op != "AND" && op != "OR") { pos = before; return true; }
+          if (!term()) return false;
+        }
+      };
+      if (!expression(0)) return false;
+      spaces(); return pos == value.size();
+    }
     std::string required(const Table &table, std::string_view key)
     {
       auto value = table[key].value<std::string>();
@@ -407,7 +492,7 @@ namespace registry
     keys(doc, {"format", "package", "packages", "integration", "exports"});
     if (doc["format"].value<std::int64_t>() != 1) throw std::invalid_argument("invalid contract format");
     auto &identity = table_at(doc, "package");
-    keys(identity, {"source", "registry", "publisher", "name", "version"});
+    keys(identity, {"source", "registry", "publisher", "name", "version", "description", "license", "repository", "homepage", "keywords"});
     if (required(identity, "source") != "registry") throw std::invalid_argument("not a Registry package");
     auto registry = required(identity, "registry"), publisher = required(identity, "publisher");
     auto package = required(identity, "name"), version = required(identity, "version");
@@ -417,6 +502,44 @@ namespace registry
     number(out, "format", 1); field(out, "identity-source", "registry");
     field(out, "registry", registry); field(out, "publisher", publisher); field(out, "package", package);
     field(out, "version", version_semantics(version));
+    for (auto name : {"description", "license", "repository", "homepage"})
+      if (identity.contains(name) && !identity[name].value<std::string>())
+        throw std::invalid_argument("package metadata field must be a string");
+    if (identity.contains("keywords") && !identity["keywords"].as_array())
+      throw std::invalid_argument("package keywords must be an array");
+    if (auto description = identity["description"].value<std::string>())
+    {
+      if (description->empty() || description->size() > 240 ||
+          description->find_first_of("\r\n\0", 0, 3) != description->npos)
+        throw std::invalid_argument("invalid package description");
+      field(out, "description", *description);
+    }
+    if (auto license = identity["license"].value<std::string>())
+    {
+      if (!valid_spdx(*license)) throw std::invalid_argument("invalid SPDX license expression");
+      field(out, "license", *license);
+    }
+    for (auto name : {"repository", "homepage"})
+      if (auto url = identity[name].value<std::string>())
+      {
+        if (!valid_url(*url)) throw std::invalid_argument("invalid package URL");
+        field(out, name == std::string_view{"repository"} ? "repository-url" : "homepage", *url);
+      }
+    if (auto *keywords = identity["keywords"].as_array())
+    {
+      if (keywords->size() > 12) throw std::invalid_argument("too many package keywords");
+      std::set<std::string> seen;
+      if (!keywords->empty()) number(out, "keyword-count", keywords->size());
+      for (const auto &node : *keywords)
+      {
+        auto value = node.value<std::string>();
+        if (!value || value->empty() || value->size() > 32 ||
+            !std::all_of(value->begin(), value->end(), [](unsigned char c)
+              { return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-'; }) ||
+            !seen.insert(*value).second) throw std::invalid_argument("invalid package keyword");
+        field(out, "keyword", *value);
+      }
+    }
     auto *dependencies = doc["packages"].as_array();
     number(out, "dependency-count", dependencies ? dependencies->size() : 0);
     if (dependencies) for (const auto &node : *dependencies)
@@ -509,6 +632,14 @@ namespace registry
       field(out, "release-package", package); field(out, "version", version_semantics(release.version));
       field(out, "content-id", release.content_id);
       field(out, "contract", contract_semantics(release.contract));
+      if (release.state != "published")
+      {
+        if ((release.state != "deprecated" && release.state != "yanked" && release.state != "revoked") ||
+            release.reason.empty() || release.reason.size() > 500)
+          throw std::invalid_argument("invalid signed package lifecycle");
+        field(out, "lifecycle-state", release.state);
+        field(out, "lifecycle-reason", release.reason);
+      }
     }
     return sha256_id(out);
   }
@@ -528,6 +659,28 @@ namespace registry
     std::string out = "VIX-REGISTRY-HEAD-v1\n";
     number(out, "format", 1); field(out, "registry-id", registry); number(out, "sequence", sequence);
     field(out, "snapshot-digest", snapshot); field(out, "authority-id", authority); field(out, "key-id", key);
+    return out;
+  }
+  std::string trust_payload(std::string_view registry, std::string_view authority,
+      std::uint64_t generation, std::string_view active_key,
+      const std::vector<std::pair<std::string, std::string>> &keys)
+  {
+    std::string out = "VIX-REGISTRY-TRUST-v1\n";
+    number(out, "format", 1); field(out, "registry-id", registry);
+    field(out, "authority-id", authority); number(out, "generation", generation);
+    field(out, "active-key-id", active_key); number(out, "key-count", keys.size());
+    for (const auto &[id, public_key] : keys)
+    { field(out, "key-id", id); field(out, "public-key", public_key); }
+    return out;
+  }
+  std::string rotated_head_payload(std::string_view registry, std::uint64_t sequence,
+      std::string_view snapshot, std::string_view authority, std::string_view key,
+      std::uint64_t trust_generation)
+  {
+    std::string out = "VIX-REGISTRY-HEAD-v2\n";
+    number(out, "format", 2); field(out, "registry-id", registry); number(out, "sequence", sequence);
+    field(out, "snapshot-digest", snapshot); field(out, "authority-id", authority);
+    field(out, "key-id", key); number(out, "trust-generation", trust_generation);
     return out;
   }
   std::string toml_quote(std::string_view value)

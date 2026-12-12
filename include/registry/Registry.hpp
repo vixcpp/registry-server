@@ -22,6 +22,8 @@ namespace registry
     std::string key_id;
     std::filesystem::path root;
     std::filesystem::path private_key;
+    std::filesystem::path trust_manifest;
+    std::filesystem::path recovery_public_key;
     std::filesystem::path certificate;
     std::filesystem::path tls_key;
     std::map<std::string, std::string> publisher_tokens;
@@ -69,6 +71,7 @@ namespace registry
     rix::Response catalog_publisher(const rix::Request &request);
     rix::Response statistics();
     rix::Response catalog_version(const rix::Request &request);
+    rix::Response lifecycle(const rix::Request &request);
     rix::Response attributed_object(const rix::Request &request);
     void reconcile_catalog();
     void load_state();
@@ -82,6 +85,9 @@ namespace registry
 
     Config config_;
     std::array<std::uint8_t, 32> signing_key_{};
+    std::string trust_manifest_bytes_;
+    std::map<std::string, std::string> trust_keys_;
+    std::uint64_t trust_generation_{};
     std::map<PackageKey, std::vector<Release>> releases_;
     std::uint64_t sequence_{};
     std::string snapshot_id_;

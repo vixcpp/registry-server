@@ -197,6 +197,19 @@ def run(exe, temp):
             publish_config = temp / "publishing.toml"
             publish_config.write_text(f'format = 1\n[registries.vix]\nendpoint = "{origin}"\n')
             cli_env = dict(env, VIX_PUBLISH_CONFIG=str(publish_config), SSL_CERT_FILE=str(cert))
+            cli_env["XDG_STATE_HOME"] = str(temp / "cli-state")
+            cli_env["XDG_CACHE_HOME"] = str(temp / "cli-cache")
+            registry_config = temp / "registries.toml"
+            registry_config.write_text(f'format = 1\n[[registry]]\nid = "vix"\n'
+                f'authority-id = "vix-authority"\nlocations = ["{origin}"]\n'
+                f'[[trusted-key]]\nauthority-id = "vix-authority"\nkey-id = "local-key"\n'
+                f'algorithm = "ed25519"\npublic-key = "{public.read_bytes().hex()}"\n')
+            cli_env["VIX_REGISTRY_CONFIG"] = str(registry_config)
+            def cli_run(*args, cwd, succeeds=True):
+                result = subprocess.run([cli, *args], cwd=cwd, env=cli_env,
+                    capture_output=True, text=True, timeout=20)
+                assert (result.returncode == 0) == succeeds, (args, result.stdout, result.stderr)
+                return result
             cli_env.pop("CI", None)
             cli_process = subprocess.Popen([cli, "publish"], cwd=package_root, env=cli_env,
                                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -218,6 +231,40 @@ def run(exe, temp):
             reader.join(timeout=2)
             assert "Published example/sample@1.0.0" in "".join(output), (output, cli_process.stderr.read())
             assert request(opener, origin + "/api/v1/catalog/example/sample")[0] == 200
+            consumer = temp / "lifecycle-consumer"
+            consumer.mkdir()
+            (consumer / "vix.toml").write_text('format = 1\n[project]\nname = "lifecycle-consumer"\n'
+                '[[targets]]\nname = "app"\nkind = "executable"\nsources = ["main.cpp"]\n')
+            (consumer / "main.cpp").write_text('int main() { return 0; }\n')
+            cli_run("add", "example/sample", "--registry", "vix", "--version", "exact=1.0.0", cwd=consumer)
+            cli_run("install", cwd=consumer)
+            cli_run("install", "--offline", cwd=consumer)
+            lifecycle_url = origin + "/api/v1/packages/example/sample/versions/1.0.0/lifecycle"
+            assert request(opener, lifecycle_url, {"Content-Type": "application/json"}, "PUT",
+                b'{"state":"yanked","reason":"fixture withdrawal"}')[0] == 403
+            changed = request(opener, lifecycle_url, headers, "PUT",
+                b'{"state":"deprecated","reason":"use a newer release"}')
+            assert changed[0] == 200, changed
+            version_record = json.loads(request(opener,
+                origin + "/api/v1/catalog/example/sample/versions/1.0.0")[2])
+            assert version_record["state"] == "deprecated" and version_record["reason"] == "use a newer release"
+            assert "deprecated" in cli_run("update", cwd=consumer).stdout.lower()
+            assert request(opener, lifecycle_url, headers, "PUT",
+                b'{"state":"yanked","reason":"withdrawn for testing"}')[0] == 200
+            assert "yanked" in cli_run("update", cwd=consumer).stdout.lower()
+            compatible = temp / "lifecycle-compatible"
+            compatible.mkdir()
+            (compatible / "vix.toml").write_text((consumer / "vix.toml").read_text())
+            (compatible / "main.cpp").write_text('int main() { return 0; }\n')
+            cli_run("add", "example/sample", "--registry", "vix",
+                "--version", "compatible=1.0.0", cwd=compatible, succeeds=False)
+            assert request(opener, lifecycle_url, headers, "PUT",
+                b'{"state":"revoked","reason":"verified compromise"}')[0] == 200
+            cli_run("update", cwd=consumer, succeeds=False)
+            offline = cli_run("install", "--offline", cwd=consumer, succeeds=False)
+            assert "revoked" in offline.stderr.lower()
+            assert request(opener, lifecycle_url, headers, "PUT",
+                b'{"state":"published","reason":"restore"}')[0] == 409
             hidden = request(opener, origin + "/api/v1/admin/packages/example/sample/visibility",
                              headers, "PUT", b'{"hidden":true,"reason":"fixture moderation"}')
             assert hidden[0] == 200 and request(

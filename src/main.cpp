@@ -1,11 +1,16 @@
 #include <registry/Registry.hpp>
+#include <registry/Protocol.hpp>
 
 #include <openssl/evp.h>
+#include <toml.hpp>
 
 #include <array>
 #include <cerrno>
 #include <cstring>
 #include <iostream>
+#include <fstream>
+#include <iterator>
+#include <algorithm>
 #include <stdexcept>
 #include <thread>
 #include <fcntl.h>
@@ -55,10 +60,68 @@ int main(int argc, char **argv)
       create_key(argv[3], public_key.data(), public_key.size(), 0644);
       return 0;
     }
+    if (argc == 4 && std::strcmp(argv[1], "--sign-trust") == 0)
+    {
+      auto doc = toml::parse_file(argv[2]);
+      auto registry_id = doc["registry-id"].value<std::string>();
+      auto authority_id = doc["authority-id"].value<std::string>();
+      auto generation = doc["generation"].value<std::int64_t>();
+      auto active = doc["active-key-id"].value<std::string>();
+      auto format = doc["format"].value<std::int64_t>();
+      auto *entries = doc["keys"].as_array();
+      if (!registry_id || !registry::valid_registry_id(*registry_id) || !authority_id ||
+          !registry::valid_name(*authority_id) || !generation || *generation <= 0 ||
+          !active || !registry::valid_name(*active) || !format || *format != 1 ||
+          !entries || entries->empty() || entries->size() > 32 || doc["signature"])
+        throw std::invalid_argument("invalid unsigned trust manifest");
+      std::vector<std::pair<std::string, std::string>> keys;
+      for (const auto &entry : *entries)
+      {
+        auto *table = entry.as_table();
+        auto id = table ? (*table)["id"].value<std::string>() : std::nullopt;
+        auto public_key = table ? (*table)["public-key"].value<std::string>() : std::nullopt;
+        if (!table || table->size() != 2 || !id || !registry::valid_name(*id) ||
+            !public_key || public_key->size() != 64 ||
+            !std::all_of(public_key->begin(), public_key->end(), [](char c)
+              { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }))
+          throw std::invalid_argument("invalid unsigned trust key");
+        keys.emplace_back(*id, *public_key);
+      }
+      if (!std::is_sorted(keys.begin(), keys.end()) ||
+          std::adjacent_find(keys.begin(), keys.end(), [](const auto &a, const auto &b)
+            { return a.first == b.first; }) != keys.end() ||
+          std::none_of(keys.begin(), keys.end(), [&](const auto &item) { return item.first == *active; }))
+        throw std::invalid_argument("trust keys must be sorted, unique and contain the active key");
+      auto status = std::filesystem::symlink_status(argv[3]);
+      if (!std::filesystem::is_regular_file(status) ||
+          (status.permissions() & (std::filesystem::perms::group_all | std::filesystem::perms::others_all)) !=
+            std::filesystem::perms::none)
+        throw std::invalid_argument("recovery private key must be a private regular file");
+      std::ifstream input(argv[3], std::ios::binary);
+      std::string secret{std::istreambuf_iterator<char>{input}, std::istreambuf_iterator<char>{}};
+      if (secret.size() != 32) throw std::invalid_argument("recovery private key must be 32 raw bytes");
+      const auto payload = registry::trust_payload(*registry_id, *authority_id,
+          static_cast<std::uint64_t>(*generation), *active, keys);
+      auto *key = EVP_PKEY_new_raw_private_key(EVP_PKEY_ED25519, nullptr,
+          reinterpret_cast<const unsigned char *>(secret.data()), secret.size());
+      auto *context = EVP_MD_CTX_new();
+      std::array<unsigned char, 64> signature{};
+      std::size_t length = signature.size();
+      const bool okay = key && context && EVP_DigestSignInit(context, nullptr, nullptr, nullptr, key) == 1 &&
+          EVP_DigestSign(context, signature.data(), &length,
+              reinterpret_cast<const unsigned char *>(payload.data()), payload.size()) == 1 &&
+          length == signature.size();
+      EVP_MD_CTX_free(context);
+      EVP_PKEY_free(key);
+      if (!okay) throw std::runtime_error("trust manifest signing failed");
+      std::cout << registry::hex({reinterpret_cast<const char *>(signature.data()), signature.size()}) << '\n';
+      return 0;
+    }
     if (argc != 2)
     {
       std::cerr << "usage: registry_server CONFIG.toml\n"
-                   "       registry_server --generate-key PRIVATE.raw PUBLIC.raw\n";
+                   "       registry_server --generate-key PRIVATE.raw PUBLIC.raw\n"
+                   "       registry_server --sign-trust UNSIGNED.toml RECOVERY_PRIVATE.raw\n";
       return 2;
     }
     registry::Registry service{registry::load_config(argv[1])};

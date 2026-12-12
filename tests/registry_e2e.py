@@ -24,7 +24,7 @@ if not MIRROR:
 
 
 def run(args, cwd, env, success=True, timeout=90):
-    if args and args[0] == "vix" and len(args) > 1 and args[1] in ("add", "publish", "install") and os.environ.get("VIX_CLI_UNDER_TEST"):
+    if args and args[0] == "vix" and os.environ.get("VIX_CLI_UNDER_TEST"):
         args = [os.environ["VIX_CLI_UNDER_TEST"], *args[1:]]
     result = subprocess.run(args, cwd=cwd, env=env, text=True, capture_output=True, timeout=timeout)
     if success != (result.returncode == 0):
@@ -49,6 +49,8 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
     git_config.write_text(f'[url "{Path(MIRROR).resolve().as_uri()}"]\n'
                           '    insteadOf = https://github.com/rixcpp/rix.git\n')
     env = os.environ.copy()
+    if os.environ.get("VIX_CLI_UNDER_TEST"):
+        env["VIX_SELECTED_SDK_PREFIX"] = str(Path(shutil.which("vix")).resolve().parents[1])
     for variable in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
         env.pop(variable, None)
     for name in ("HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
@@ -76,6 +78,22 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
     private, public = base / "authority.key", base / "authority.pub"
     run([str(executable), "--generate-key", str(private), str(public)], ROOT, service_env)
     assert private.stat().st_mode & 0o077 == 0
+    next_private, next_public = base / "next-authority.key", base / "next-authority.pub"
+    recovery_private, recovery_public = base / "recovery.key", base / "recovery.pub"
+    run([str(executable), "--generate-key", str(next_private), str(next_public)], ROOT, service_env)
+    run([str(executable), "--generate-key", str(recovery_private), str(recovery_public)], ROOT, service_env)
+    trust_path = base / "trust.toml"
+    def write_trust(generation, active, keys, signer=recovery_private):
+        unsigned = (f'format = 1\nregistry-id = "vix"\nauthority-id = "vix-authority"\n'
+                    f'generation = {generation}\nactive-key-id = "{active}"\n')
+        for key_id, key_file in keys:
+            unsigned += f'[[keys]]\nid = "{key_id}"\npublic-key = "{key_file.read_bytes().hex()}"\n'
+        unsigned_path = base / "unsigned-trust.toml"
+        unsigned_path.write_text(unsigned)
+        signature = run([str(executable), "--sign-trust", str(unsigned_path), str(signer)],
+                        ROOT, service_env).stdout.strip()
+        trust_path.write_text(unsigned.replace('[[keys]]', f'signature = "{signature}"\n[[keys]]', 1))
+    write_trust(1, "local-key", [("local-key", public), ("next-key", next_public)])
     cert, tls_key = base / "server.pem", base / "server.key"
     run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
          "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
@@ -93,6 +111,7 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
     config.write_text(f'format = 1\nregistry-id = "vix"\nauthority-id = "vix-authority"\n'
                       f'key-id = "local-key"\nport = {port}\n'
                       f'data-root = "{data_root}"\nsigning-key-file = "{private}"\n'
+                      f'trust-manifest-file = "{trust_path}"\nrecovery-public-key-file = "{recovery_public}"\n'
                       f'tls-certificate-file = "{cert}"\ntls-private-key-file = "{tls_key}"\n'
                       'maximum-publication-bytes = 8388608\n'
                       + (f'[web]\npublic-origin = "https://localhost:{web_port}"\n'
@@ -108,9 +127,9 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
     registries = base / "registries.toml"
     registries.write_text(f'format = 1\n[[registry]]\nid = "vix"\n'
                           f'authority-id = "vix-authority"\nlocations = ["{endpoint}"]\n'
-                          f'[[trusted-key]]\nauthority-id = "vix-authority"\n'
-                          f'key-id = "local-key"\nalgorithm = "ed25519"\n'
-                          f'public-key = "{public.read_bytes().hex()}"\n')
+                          f'[[recovery-key]]\nauthority-id = "vix-authority"\n'
+                          f'algorithm = "ed25519"\n'
+                          f'public-key = "{recovery_public.read_bytes().hex()}"\n')
     env["VIX_REGISTRY_CONFIG"] = str(registries)
 
     service_env.update({"VIX_TEST_TOKEN": env["VIX_TEST_TOKEN"], "SSL_CERT_FILE": env["SSL_CERT_FILE"]})
@@ -136,6 +155,10 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         (publisher / "vix.package.toml").write_text(
             'format = 1\n[package]\nsource = "registry"\nregistry = "vix"\n'
             'publisher = "acme"\nname = "answer"\nversion = "1.0.0"\n'
+            'description = "A tiny library that returns the answer."\n'
+            'license = "MIT OR Apache-2.0"\n'
+            'repository = "https://github.com/acme/answer"\n'
+            'homepage = "https://example.org/answer"\nkeywords = ["answer", "math"]\n'
             '[integration]\ntype = "native-vix"\ninclude-roots = ["include"]\n'
             '[[exports]]\nname = "core"\nproject-target = "answer_core"\n')
         (publisher / "vix.toml").write_text(
@@ -182,6 +205,12 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         details = json.loads(details_body)
         assert details["latest_version"] == "1.0.0" and details["downloads"] == 0
         assert details["description"] == "A tiny library that returns the answer."
+        assert details["license"] == "MIT OR Apache-2.0"
+        assert details["repository"] == "https://github.com/acme/answer"
+        assert details["homepage"] == "https://example.org/answer"
+        assert details["keywords"] == ["answer", "math"]
+        assert json.loads(request(endpoint + "/api/v1/catalog?q=math", cert)[1])["total"] == 1
+        assert json.loads(request(endpoint + "/api/v1/catalog?q=missing-word", cert)[1])["total"] == 0
         assert details["readme"].startswith("# Answer") and details["license_text"] == "Test license text.\n"
         if frontend:
             frontend_environment = dict(env, VITE_REGISTRY_API_URL=endpoint,
@@ -363,7 +392,44 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
         else:
             raise AssertionError("Registry did not reload persisted metadata")
         assert request(endpoint + "/metadata/v1/registries/vix/head.toml", cert)[0] == 200
-        print("Registry end-to-end passed: versions, transitive dependency, signed resolution, integrity rejection, completed and interrupted downloads, build, run, offline reuse, restart" +
+        first_head = (data_root / "metadata/v1/registries/vix/head.toml").read_text()
+        assert 'trust-generation = 1' in first_head
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=15) == 0, process.stderr.read()
+        write_trust(2, "next-key", [("local-key", public), ("next-key", next_public)])
+        config.write_text(config.read_text().replace('key-id = "local-key"', 'key-id = "next-key"')
+                          .replace(f'signing-key-file = "{private}"', f'signing-key-file = "{next_private}"'))
+        process = subprocess.Popen([str(executable), str(config)], cwd=deployment, env=service_env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(100):
+            if process.poll() is not None:
+                raise AssertionError(f"rotated Registry failed: {process.stderr.read()}")
+            try:
+                if request(endpoint + "/health", cert)[0] == 200: break
+            except OSError: time.sleep(0.05)
+        else: raise AssertionError("rotated Registry did not become ready")
+        rotated_head = (data_root / "metadata/v1/registries/vix/head.toml").read_text()
+        assert 'trust-generation = 2' in rotated_head and 'key-id = "next-key"' in rotated_head
+        assert rotated_head != first_head
+        run(["vix", "update"], consumer, env)
+        process.send_signal(signal.SIGTERM)
+        assert process.wait(timeout=15) == 0, process.stderr.read()
+        write_trust(3, "next-key", [("local-key", public), ("next-key", next_public)], signer=private)
+        forged = subprocess.run([str(executable), str(config)], cwd=deployment, env=service_env,
+                                capture_output=True, text=True, timeout=10)
+        assert forged.returncode != 0 and "recovery signature is invalid" in forged.stderr
+        write_trust(3, "next-key", [("next-key", next_public)])
+        process = subprocess.Popen([str(executable), str(config)], cwd=deployment, env=service_env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        for _ in range(100):
+            if process.poll() is not None:
+                raise AssertionError(f"retired-key Registry failed: {process.stderr.read()}")
+            try:
+                if request(endpoint + "/health", cert)[0] == 200: break
+            except OSError: time.sleep(0.05)
+        else: raise AssertionError("retired-key Registry did not become ready")
+        run(["vix", "update"], consumer, env)
+        print("Registry end-to-end passed: versions, metadata, signed resolution, recovery-key rotation and retirement, integrity rejection, completed and interrupted downloads, build, run, offline reuse, restart" +
               (", live frontend package page" if frontend else ""))
     finally:
         if process.poll() is None:

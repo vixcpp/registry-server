@@ -15,6 +15,8 @@ namespace registry
     std::string version;
     std::string content_id;
     std::string contract;
+    std::string state{"published"};
+    std::string reason;
   };
 
   struct Publication
@@ -43,5 +45,11 @@ namespace registry
       const std::vector<std::tuple<std::string, std::string, std::string>> &entries);
   std::string head_payload(std::string_view registry, std::uint64_t sequence,
       std::string_view snapshot, std::string_view authority, std::string_view key);
+  std::string trust_payload(std::string_view registry, std::string_view authority,
+      std::uint64_t generation, std::string_view active_key,
+      const std::vector<std::pair<std::string, std::string>> &keys);
+  std::string rotated_head_payload(std::string_view registry, std::uint64_t sequence,
+      std::string_view snapshot, std::string_view authority, std::string_view key,
+      std::uint64_t trust_generation);
   std::string toml_quote(std::string_view value);
 }
