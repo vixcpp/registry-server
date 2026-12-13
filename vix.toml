@@ -21,7 +21,7 @@ visibility = "private"
 alias = "rix"
 source = "git"
 repository = "https://github.com/rixcpp/rix.git"
-revision = { commit = "7f94853a84ae60151479550c4f802bf79ebd9295" }
+revision = { commit = "67440a5e4092555f61aa04dd1dedd4779a380c1c" }
 
 [[targets]]
 name = "database_contract"
