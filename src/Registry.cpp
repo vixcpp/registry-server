@@ -208,6 +208,14 @@ namespace registry
       return !value.empty() && value.find_first_of("/?#@\\\r\n") == value.npos &&
              value.find(' ') == value.npos;
     }
+    bool has_storage_capacity(const fs::path &root, std::uint64_t reserve,
+                              std::uint64_t operation_bytes)
+    {
+      std::error_code error;
+      const auto space = fs::space(root, error);
+      if (error) throw fs::filesystem_error("inspect Registry storage", root, error);
+      return space.available >= reserve && operation_bytes <= space.available - reserve;
+    }
     std::string env_secret(const toml::table &table, std::string_view key)
     {
       auto variable = table[key].value<std::string>();
@@ -218,7 +226,7 @@ namespace registry
     }
   }
 
-  Config load_config(const fs::path &path)
+  Config load_config(const fs::path &path, bool validation_only)
   {
     auto doc = toml::parse_file(path.string());
     if (sequence_at(doc, "format") != 1) throw std::invalid_argument("Registry config format must be 1");
@@ -270,6 +278,12 @@ namespace registry
         throw std::invalid_argument("publisher byte limit must be 1 KiB..1 TiB");
       config.maximum_publisher_bytes = static_cast<std::uint64_t>(*limit);
     }
+    if (auto reserve = doc["minimum-free-bytes"].value<std::int64_t>())
+    {
+      if (*reserve < 0 || *reserve > 1024LL * 1024 * 1024 * 1024)
+        throw std::invalid_argument("minimum free storage must be 0..1 TiB");
+      config.minimum_free_bytes = static_cast<std::uint64_t>(*reserve);
+    }
     if (auto *server = doc["server"].as_table())
     {
       auto number = [&](std::string_view name, std::int64_t minimum, std::int64_t maximum,
@@ -315,8 +329,11 @@ namespace registry
         if (value->empty()) throw std::invalid_argument("administrator GitHub username is empty");
         config.administrator_github_username = *value;
       }
-      config.github_client_id = env_secret(*web, "github-client-id-env");
-      config.github_client_secret = env_secret(*web, "github-client-secret-env");
+      if (!validation_only)
+      {
+        config.github_client_id = env_secret(*web, "github-client-id-env");
+        config.github_client_secret = env_secret(*web, "github-client-secret-env");
+      }
       if (config.github_client_id.empty() != config.github_client_secret.empty())
         throw std::invalid_argument("GitHub client ID and secret must both be configured");
       if (config.development)
@@ -353,7 +370,7 @@ namespace registry
     return config;
   }
 
-  Registry::Registry(Config config) : config_(std::move(config))
+  Registry::Registry(Config config, bool validate_only) : config_(std::move(config))
   {
     std::error_code error;
     if (fs::is_symlink(fs::symlink_status(config_.root, error)))
@@ -395,6 +412,9 @@ namespace registry
         (std::to_string(trust_generation_) + ".toml"), trust_manifest_bytes_);
     }
     load_state();
+    // Backup verification uses the same signed observation and package
+    // validation as startup, without changing SQLite or starting a server.
+    if (validate_only) return;
     if (sequence_ && trust_generation_)
     {
       auto head = toml::parse(read_relative(fs::path("metadata/v1/registries") / config_.registry_id / "head.toml"));
@@ -757,6 +777,11 @@ namespace registry
       if (publisher_bytes > config_.maximum_publisher_bytes ||
           content.size() > config_.maximum_publisher_bytes - publisher_bytes)
         return status(429, "publisher_storage_quota_exceeded");
+      // Account for object staging and the next immutable signed snapshot.
+      // This is admission headroom, not a transactional disk reservation.
+      if (!has_storage_capacity(config_.root, config_.minimum_free_bytes,
+                                3 * content.size() + 4 * 1024 * 1024))
+        return status(507, "insufficient_storage");
       if (!platform_->authorize_publication(authorization.substr(7), publisher,
                                             package, version, content_id))
         return status(401, "unauthorized");
@@ -813,6 +838,12 @@ namespace registry
     if (!actor) return status(403, "lifecycle_forbidden");
     std::lock_guard lock(mutex_);
     if (!storage_healthy_) return status(500, "registry_error");
+    try
+    {
+      if (!has_storage_capacity(config_.root, config_.minimum_free_bytes, 4 * 1024 * 1024))
+        return status(507, "insufficient_storage");
+    }
+    catch (const fs::filesystem_error &) { return status(500, "registry_error"); }
     auto found = releases_.find({publisher, package});
     if (found == releases_.end()) return status(404, "not_found");
     auto release = std::find_if(found->second.begin(), found->second.end(), [&](const Release &value)
@@ -949,7 +980,8 @@ namespace registry
       try
       {
         std::lock_guard lock(mutex_);
-        if (!storage_healthy_ || database_->query("SELECT 1").empty())
+        if (!storage_healthy_ || database_->query("SELECT 1").empty() ||
+            !has_storage_capacity(config_.root, config_.minimum_free_bytes, 0))
           return status(503, "not_ready");
         return status(200, "ready");
       }

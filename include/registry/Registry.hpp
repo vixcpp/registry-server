@@ -32,6 +32,7 @@ namespace registry
     std::size_t maximum_packages_per_publisher{1000};
     std::size_t maximum_versions_per_package{1000};
     std::uint64_t maximum_publisher_bytes{2ULL * 1024 * 1024 * 1024};
+    std::uint64_t minimum_free_bytes{256ULL * 1024 * 1024};
     std::size_t max_active_connections{32};
     std::size_t handler_workers{4};
     std::size_t pending_handlers{8};
@@ -53,12 +54,12 @@ namespace registry
     std::string github_ca_file;
   };
 
-  Config load_config(const std::filesystem::path &path);
+  Config load_config(const std::filesystem::path &path, bool validation_only = false);
 
   class Registry final
   {
   public:
-    explicit Registry(Config config);
+    explicit Registry(Config config, bool validate_only = false);
     ~Registry();
     void register_routes(rix::App &app);
     const Config &config() const noexcept { return config_; }

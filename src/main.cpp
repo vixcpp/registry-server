@@ -117,11 +117,42 @@ int main(int argc, char **argv)
       std::cout << registry::hex({reinterpret_cast<const char *>(signature.data()), signature.size()}) << '\n';
       return 0;
     }
+    if (argc == 5 && std::strcmp(argv[1], "--verify-state") == 0)
+    {
+      auto config = registry::load_config(argv[2], true);
+      config.root = argv[3];
+      config.private_key = argv[4];
+      const auto head_path = config.root / "metadata/v1/registries" /
+          config.registry_id / "head.toml";
+      const auto head = toml::parse_file(head_path.string());
+      const auto format = head["format"].value<std::int64_t>();
+      const auto key_id = head["key-id"].value<std::string>();
+      if (!format || !key_id || (*format != 1 && *format != 2))
+        throw std::invalid_argument("backup signed head format or key is invalid");
+      config.key_id = *key_id;
+      if (*format == 2)
+      {
+        const auto generation = head["trust-generation"].value<std::int64_t>();
+        if (!generation || *generation < 1 || config.recovery_public_key.empty())
+          throw std::invalid_argument("backup recovery authority is unavailable");
+        config.trust_manifest = config.root / "metadata/v1/registries" /
+            config.registry_id / "trust" / (std::to_string(*generation) + ".toml");
+      }
+      else
+      {
+        config.trust_manifest.clear();
+        config.recovery_public_key.clear();
+      }
+      registry::Registry verified{std::move(config), true};
+      std::cout << "signed Registry state verified\n";
+      return 0;
+    }
     if (argc != 2)
     {
       std::cerr << "usage: registry_server CONFIG.toml\n"
                    "       registry_server --generate-key PRIVATE.raw PUBLIC.raw\n"
-                   "       registry_server --sign-trust UNSIGNED.toml RECOVERY_PRIVATE.raw\n";
+                   "       registry_server --sign-trust UNSIGNED.toml RECOVERY_PRIVATE.raw\n"
+                   "       registry_server --verify-state CONFIG.toml DATA_ROOT SIGNING_KEY.raw\n";
       return 2;
     }
     registry::Registry service{registry::load_config(argv[1])};
