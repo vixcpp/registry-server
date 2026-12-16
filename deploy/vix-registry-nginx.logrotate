@@ -1,0 +1,14 @@
+/var/log/nginx/vix-registry-api.access.log {
+    daily
+    rotate 14
+    maxsize 20M
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 www-data adm
+    sharedscripts
+    postrotate
+        /bin/systemctl kill --signal=USR1 nginx.service >/dev/null 2>&1 || true
+    endscript
+}

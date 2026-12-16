@@ -4,7 +4,7 @@ The Registry is a C++20 application built with Rix and the native Vix Toolchain.
 
 ## Build and local validation
 
-The native manifest pins the unified Rix Git package at commit `7f94853a84ae60151479550c4f802bf79ebd9295`, published on the canonical Rix `main` branch. No Rix source, submodule, CMake project or Ninja workflow is embedded here.
+The native manifest and lock pin the unified Rix Git package at commit `67440a5e4092555f61aa04dd1dedd4779a380c1c`. No Rix source, submodule, CMake project or Ninja workflow is embedded here.
 
 ```sh
 vix install
@@ -12,9 +12,14 @@ vix build registry_server -r
 vix test
 RIX_GIT_MIRROR=/path/to/rix-git-mirror /usr/bin/python3.12 tests/registry_e2e.py
 /usr/bin/python3.12 tests/platform_auth_e2e.py
+/usr/bin/python3.12 tests/deployment_backup.py
+REGISTRY_ONLINE_BACKUP_FIXTURE=1 REGISTRY_STORAGE_FIXTURE=1 \
+  RIX_GIT_MIRROR=/path/to/rix-git-mirror /usr/bin/python3.12 tests/registry_e2e.py
+RIX_GIT_MIRROR=/path/to/rix-git-mirror /usr/bin/python3.12 tests/online_backup_s3.py
 ```
 
 The integration fixture builds and runs outside the Vix Toolchain with the executable's sibling `.vix-runtime` directory, a local HTTPS certificate, generated Ed25519 key and isolated data. Its Git rewrite is private to the fixture; the committed manifest and lock contain only the canonical Rix URL and content digest. `tests/platform_auth_e2e.py` uses a local GitHub HTTPS fixture. Set `VIX_CLI_UNDER_TEST` to a candidate CLI to include browser-assisted publication and attributed acquisition; no production GitHub credentials are required for fixture tests.
+The S3 fixture additionally requires `tests/requirements-s3.txt`, `rclone`, and a local Moto server. It exercises encrypted upload, reuse, retention, tamper rejection and populated restoration through an S3-compatible API. It does not establish live Cloudflare R2 compatibility.
 
 ## Data and authority
 
@@ -59,6 +64,6 @@ An optional recovery-signed trust manifest authorizes the active Ed25519 signing
 
 ## Operating boundaries
 
-The initial service uses a single writer, SQLite WAL, a private local filesystem and bounded Rix server resources. Default publication JSON is at most 8 MiB (configurable up to 32 MiB), with publisher package, version and logical byte quotas. Download endpoints hash objects incrementally before streaming them; startup reconciliation still reads one bounded publication object at a time to extract metadata. OAuth and CLI authorization have local fixture validation only. The short-code throttle is process-local; distributed abuse control and multi-writer replication are not implemented. Signing-key rotation is locally validated with isolated test keys; live recovery is not qualified. The first release does not collect client IP addresses for download statistics.
+The initial service uses a single writer, SQLite WAL, a private local filesystem and bounded Rix server resources. Default publication JSON is at most 8 MiB (configurable up to 32 MiB), with publisher package, version and logical byte quotas. Publication and lifecycle admission check configurable free-space headroom before writing; this is not a filesystem reservation. Download endpoints hash objects incrementally before streaming them; startup reconciliation still reads one bounded publication object at a time to extract metadata. OAuth and CLI authorization have local fixture validation only. The short-code throttle is process-local; distributed abuse control and multi-writer replication are not implemented. Signing-key rotation is locally validated with isolated test keys; live recovery is not qualified. The first release does not collect client IP addresses for download statistics.
 
 See [deployment preparation](deploy/README.md), the [configuration template](deploy/registry.production.toml.example) and the [engineering work record](docs/engineering/platform-work.md) for exact remaining steps and qualification boundaries.

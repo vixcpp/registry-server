@@ -1,0 +1,2 @@
+RCLONE_CONFIG=/etc/vix-registry/rclone.conf
+VIX_REGISTRY_BACKUP_REMOTE=encrypted:production

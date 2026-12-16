@@ -1,0 +1,19 @@
+# Copy to /etc/vix-registry/rclone.conf with mode 0600. Replace all placeholders.
+# Keep an offline copy of the crypt password and its second salt independently
+# of the VPS. The obscure strings are configuration obfuscation, not a backup.
+[r2]
+type = s3
+provider = Cloudflare
+env_auth = false
+access_key_id = REPLACE_WITH_R2_ACCESS_KEY_ID
+secret_access_key = REPLACE_WITH_R2_SECRET_ACCESS_KEY
+endpoint = https://REPLACE_WITH_ACCOUNT_ID.r2.cloudflarestorage.com
+acl = private
+
+[encrypted]
+type = crypt
+remote = r2:REPLACE_WITH_PRIVATE_BUCKET/registry-backups
+filename_encryption = standard
+directory_name_encryption = true
+password = REPLACE_WITH_RCLONE_OBSCURE_PASSWORD
+password2 = REPLACE_WITH_RCLONE_OBSCURE_SALT
