@@ -266,6 +266,43 @@ def completed_generations(remote: str) -> dict[str, dict]:
     return result
 
 
+def discard_incomplete(args: argparse.Namespace) -> None:
+    require_crypt(args.remote)
+    if not GENERATION.fullmatch(args.generation):
+        raise ValueError("invalid backup generation")
+    args.staging_root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (args.staging_root / ".lock").open("a+b") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        prefix = args.remote.rstrip("/") + "/generations"
+        names = {name.rstrip("/") for name in
+                 rclone("lsf", prefix, "--dirs-only", output=True).decode().splitlines()}
+        if args.generation not in names:
+            raise ValueError("incomplete generation is absent")
+        files = set(rclone("lsf", prefix + "/" + args.generation,
+                           "--files-only", output=True).decode().splitlines())
+        if "complete.json" in files:
+            raise ValueError("generation has a completion marker; refusing to discard it")
+        # A missing marker is not enough: retain at least one independently
+        # readable complete generation and its whole content-addressed pool.
+        complete = []
+        for name in sorted(names - {args.generation}):
+            if not GENERATION.fullmatch(name):
+                raise ValueError("unexpected remote generation name")
+            other_files = set(rclone("lsf", prefix + "/" + name,
+                                     "--files-only", output=True).decode().splitlines())
+            if "complete.json" in other_files:
+                complete.append(generation_manifest(args.remote, name))
+        if not complete:
+            raise ValueError("no other complete generation protects the Registry")
+        pool = args.remote.rstrip("/") + "/pool"
+        for digest in {digest for manifest in complete for digest in manifest["files"].values()}:
+            if remote_hash(pool + "/" + digest) != digest:
+                raise ValueError("retained backup object failed readback verification")
+        rclone("purge", prefix + "/" + args.generation)
+        print(json.dumps({"result": "discarded-incomplete", "generation": args.generation,
+                          "complete_generations": len(complete)}))
+
+
 def prune(args: argparse.Namespace) -> None:
     require_crypt(args.remote)
     if min(args.daily, args.weekly, args.monthly) < 0 or \
@@ -549,6 +586,10 @@ def main() -> None:
     retention.add_argument("--daily", type=int, default=7)
     retention.add_argument("--weekly", type=int, default=4)
     retention.add_argument("--monthly", type=int, default=12)
+    discard = commands.add_parser("discard-incomplete")
+    discard.add_argument("--staging-root", type=Path, required=True)
+    discard.add_argument("--remote", required=True)
+    discard.add_argument("--generation", required=True)
     reporting = commands.add_parser("status")
     reporting.add_argument("--remote", required=True)
     reporting.add_argument("--max-age-hours", type=int, default=26)
@@ -560,6 +601,8 @@ def main() -> None:
             restore(args)
         elif args.command == "prune":
             prune(args)
+        elif args.command == "discard-incomplete":
+            discard_incomplete(args)
         else:
             status(args)
     except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.TimeoutExpired) as error:

@@ -518,10 +518,32 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
                           "--validator", str(executable), "--registry-config", str(config)],
                          ROOT, backup_env, timeout=120)
             second_generation = json.loads(second.stdout)["generation"]
-            pruned = run(["/usr/bin/python3.12", str(backup), "prune",
-                          "--staging-root", str(base / "staging"), "--remote", "encrypted:registry",
-                          "--daily", "1", "--weekly", "0", "--monthly", "0"],
-                         ROOT, backup_env, timeout=120)
+            incomplete_generation = time.strftime("%Y%m%d%H%M%S", time.gmtime()) + "-abcdef123456"
+            partial_manifest = base / "partial-manifest.json"
+            partial_manifest.write_text("{}\n")
+            run(["rclone", "copyto", str(partial_manifest),
+                 "encrypted:registry/generations/" + incomplete_generation + "/manifest.json"],
+                ROOT, backup_env, timeout=120)
+            prune_command = ["/usr/bin/python3.12", str(backup), "prune",
+                             "--staging-root", str(base / "staging"), "--remote", "encrypted:registry",
+                             "--daily", "1", "--weekly", "0", "--monthly", "0"]
+            run(prune_command, ROOT, backup_env, success=False, timeout=120)
+            discard_command = ["/usr/bin/python3.12", str(backup), "discard-incomplete",
+                               "--staging-root", str(base / "staging"), "--remote", "encrypted:registry",
+                               "--generation", second_generation]
+            run(discard_command, ROOT, backup_env, success=False, timeout=120)
+            run(["rclone", "copyto", str(partial_manifest),
+                 "encrypted:unprotected/generations/" + incomplete_generation + "/manifest.json"],
+                ROOT, backup_env, timeout=120)
+            unprotected = discard_command.copy()
+            unprotected[unprotected.index("--remote") + 1] = "encrypted:unprotected"
+            unprotected[-1] = incomplete_generation
+            refused = run(unprotected, ROOT, backup_env, success=False, timeout=120)
+            assert "no other complete generation" in refused.stderr
+            discard_command[-1] = incomplete_generation
+            discarded = run(discard_command, ROOT, backup_env, timeout=120)
+            assert json.loads(discarded.stdout)["result"] == "discarded-incomplete"
+            pruned = run(prune_command, ROOT, backup_env, timeout=120)
             assert json.loads(pruned.stdout)["retained"] == [second_generation]
             assert json.loads(pruned.stdout)["generations_removed"] == 1
             backup_status = run(["/usr/bin/python3.12", str(backup), "status",
