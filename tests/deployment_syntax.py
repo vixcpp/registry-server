@@ -9,7 +9,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 DEPLOY = ROOT / "deploy"
-for command in ("openssl", "nginx", "systemd-analyze"):
+for command in ("openssl", "nginx", "systemd-analyze", "logrotate"):
     if shutil.which(command) is None:
         raise SystemExit(f"deployment syntax check requires {command}")
 
@@ -36,6 +36,11 @@ with tempfile.TemporaryDirectory(prefix="registry-deployment-syntax-") as tempor
                              capture_output=True, text=True)
     if checked.returncode:
         raise RuntimeError(checked.stderr)
+    checked = subprocess.run(["logrotate", "-d", "-s", str(work / "logrotate.state"),
+                              str(DEPLOY / "vix-registry-nginx.logrotate")],
+                             capture_output=True, text=True)
+    if checked.returncode:
+        raise RuntimeError(checked.stderr)
 
     site = (DEPLOY / "nginx-api.conf").read_text()
     site = site.replace("listen 80;", "listen 127.0.0.1:18080;")
@@ -57,4 +62,4 @@ with tempfile.TemporaryDirectory(prefix="registry-deployment-syntax-") as tempor
     if checked.returncode:
         raise RuntimeError(checked.stderr)
 
-print("Registry systemd and Nginx configuration syntax passed")
+print("Registry systemd, Nginx and logrotate configuration syntax passed")

@@ -9,6 +9,6 @@
     create 0640 www-data adm
     sharedscripts
     postrotate
-        /bin/systemctl kill --signal=USR1 nginx.service >/dev/null 2>&1 || true
+        /bin/systemctl kill --signal=USR1 nginx.service
     endscript
 }
