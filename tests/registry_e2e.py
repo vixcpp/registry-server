@@ -243,6 +243,15 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
                 assert browser.returncode == 0, browser.stderr[-2000:]
                 assert "A tiny library that returns the answer." in browser.stdout, browser.stdout[-3000:]
                 assert "vix add acme/answer" in browser.stdout
+                unavailable = subprocess.run([
+                    "google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
+                    "--disable-dev-shm-usage", "--no-proxy-server",
+                    "--ignore-certificate-errors", f"--user-data-dir={base / 'chrome-missing-version'}",
+                    "--virtual-time-budget=6000", "--dump-dom",
+                    f"https://localhost:{web_port}/acme/answer/versions/9.9.9"],
+                    capture_output=True, text=True, timeout=25)
+                assert unavailable.returncode == 0, unavailable.stderr[-2000:]
+                assert "This package version is unavailable." in unavailable.stdout
             finally:
                 os.killpg(web.pid, signal.SIGTERM)
                 try:
