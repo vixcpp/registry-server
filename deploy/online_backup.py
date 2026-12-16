@@ -7,6 +7,7 @@ The crypt remote may wrap a Cloudflare R2 S3 remote or a local test fixture.
 
 import argparse
 from contextlib import closing
+import errno
 import fcntl
 import hashlib
 import json
@@ -445,6 +446,17 @@ def create(args: argparse.Namespace) -> None:
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 if relative == head_rel:
                     destination.write_bytes(head)
+                elif relative.startswith("objects/sha256/"):
+                    source = safe_file(data, relative)
+                    try:
+                        os.link(source, destination)
+                    except OSError as error:
+                        if error.errno != errno.EXDEV:
+                            raise
+                        required = source.stat().st_size
+                        if shutil.disk_usage(stage).free < required + 256 * 1024 * 1024:
+                            raise ValueError("staging filesystem has insufficient space for an immutable object")
+                        shutil.copyfile(source, destination)
                 else:
                     shutil.copyfile(safe_file(data, relative), destination)
             shutil.copyfile(key, staged / "signing.raw")
