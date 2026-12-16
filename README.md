@@ -13,6 +13,7 @@ vix test
 RIX_GIT_MIRROR=/path/to/rix-git-mirror /usr/bin/python3.12 tests/registry_e2e.py
 /usr/bin/python3.12 tests/platform_auth_e2e.py
 /usr/bin/python3.12 tests/deployment_backup.py
+python3 tests/deployment_syntax.py
 REGISTRY_ONLINE_BACKUP_FIXTURE=1 REGISTRY_STORAGE_FIXTURE=1 \
   RIX_GIT_MIRROR=/path/to/rix-git-mirror /usr/bin/python3.12 tests/registry_e2e.py
 REGISTRY_ONLINE_BACKUP_FIXTURE=1 REGISTRY_BACKUP_RACE_FIXTURE=1 \
