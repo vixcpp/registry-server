@@ -464,6 +464,9 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
             assert restored_key.read_bytes() == next_private.read_bytes()
             assert (restored_data / "platform.sqlite").is_file()
             assert len(list((restored_data / "objects/sha256").glob("*/*"))) >= 2
+            source_history = sorted((data_root / "metadata/v1/registries/vix/snapshots").rglob("*.toml"))
+            restored_history = sorted((restored_data / "metadata/v1/registries/vix/snapshots").rglob("*.toml"))
+            assert len(source_history) > 2 and len(restored_history) == len(source_history)
             run(restored, ROOT, backup_env, success=False, timeout=120)
             too_old = restored.copy()
             too_old[too_old.index("--data-root") + 1] = str(base / "too-old-data")

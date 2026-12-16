@@ -167,6 +167,59 @@ def signed_inventory(data: Path, key: Path, registry: str,
     return head["sequence"], files
 
 
+def historical_metadata(data: Path, registry: str, sequence: int,
+                        trust_generation: int) -> set[str]:
+    base = Path("metadata/v1/registries") / registry
+    result: set[str] = set()
+    snapshots = data / base / "snapshots"
+    if snapshots.is_symlink():
+        raise ValueError("signed snapshot root is a symbolic link")
+    if snapshots.exists():
+        for directory, folders, names in os.walk(snapshots, followlinks=False):
+            for name in folders:
+                if (Path(directory) / name).is_symlink():
+                    raise ValueError("signed metadata contains a symbolic-link directory")
+            for name in names:
+                path = Path(directory) / name
+                if path.is_symlink():
+                    raise ValueError("signed metadata contains a symbolic-link file")
+                if ".pending." in name:
+                    continue
+                parts = path.relative_to(snapshots).parts
+                if len(parts) not in (4, 7) or not parts[0].isdigit() or \
+                        int(parts[0]) < 1 or parts[1] != "sha256" or \
+                        not re.fullmatch(r"[0-9a-f]{64}", parts[2]) or \
+                        (len(parts) == 4 and parts[3] != "snapshot.toml") or \
+                        (len(parts) == 7 and (parts[3] != "publishers" or
+                         not IDENTITY.fullmatch(parts[4]) or parts[5] != "packages" or
+                         not parts[6].endswith(".toml") or
+                         not IDENTITY.fullmatch(parts[6][:-5]))):
+                    raise ValueError("unexpected signed metadata path")
+                if int(parts[0]) > sequence:
+                    continue
+                relative = str(path.relative_to(data))
+                safe_file(data, relative)
+                result.add(relative)
+    trust = data / base / "trust"
+    if trust.is_symlink():
+        raise ValueError("recovery trust root is a symbolic link")
+    if trust.exists():
+        for path in trust.iterdir():
+            if path.is_symlink():
+                raise ValueError("recovery trust metadata is a symbolic link")
+            if path.name.endswith(".pending") or ".pending." in path.name:
+                continue
+            if not path.name.endswith(".toml") or not path.name[:-5].isdigit() or \
+                    int(path.name[:-5]) < 1:
+                raise ValueError("unexpected recovery trust metadata path")
+            if int(path.name[:-5]) > trust_generation:
+                continue
+            relative = str(path.relative_to(data))
+            safe_file(data, relative)
+            result.add(relative)
+    return result
+
+
 def rclone(*args: str, output: bool = False) -> bytes:
     result = subprocess.run(["rclone", *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             check=False, timeout=900)
@@ -348,6 +401,8 @@ def create(args: argparse.Namespace) -> None:
                 raise RuntimeError("signed head changed during three SQLite snapshots")
             sequence, files = signed_inventory(data, key, args.registry_id,
                                                head, args.recovery_public_key)
+            trust_generation = tomllib.loads(head.decode()).get("trust-generation", 0)
+            files |= historical_metadata(data, args.registry_id, sequence, trust_generation)
             for relative in files:
                 destination = staged / "data" / relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
@@ -360,6 +415,8 @@ def create(args: argparse.Namespace) -> None:
             staged_sequence, staged_files = signed_inventory(
                 staged / "data", staged / "signing.raw", args.registry_id,
                 safe_file(staged / "data", head_rel).read_bytes(), args.recovery_public_key)
+            staged_files |= historical_metadata(staged / "data", args.registry_id,
+                                                staged_sequence, trust_generation)
             if staged_sequence != sequence or staged_files != files:
                 raise ValueError("staged checkpoint changed after the signed inventory")
             validate_signed_state(args.validator, args.registry_config,
@@ -435,6 +492,9 @@ def restore(args: argparse.Namespace) -> None:
         sequence, expected = signed_inventory(stage / "data", stage / "signing.raw",
                                                manifest["registry_id"], head,
                                                args.recovery_public_key)
+        trust_generation = tomllib.loads(head.decode()).get("trust-generation", 0)
+        expected |= historical_metadata(stage / "data", manifest["registry_id"],
+                                        sequence, trust_generation)
         if sequence != manifest["sequence"]:
             raise ValueError("restored signed sequence differs")
         required = {"signing.raw", "data/platform.sqlite"} | {"data/" + name for name in expected}
