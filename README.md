@@ -15,6 +15,8 @@ RIX_GIT_MIRROR=/path/to/rix-git-mirror /usr/bin/python3.12 tests/registry_e2e.py
 /usr/bin/python3.12 tests/deployment_backup.py
 REGISTRY_ONLINE_BACKUP_FIXTURE=1 REGISTRY_STORAGE_FIXTURE=1 \
   RIX_GIT_MIRROR=/path/to/rix-git-mirror /usr/bin/python3.12 tests/registry_e2e.py
+REGISTRY_ONLINE_BACKUP_FIXTURE=1 REGISTRY_BACKUP_RACE_FIXTURE=1 \
+  RIX_GIT_MIRROR=/path/to/rix-git-mirror /usr/bin/python3.12 tests/registry_e2e.py
 RIX_GIT_MIRROR=/path/to/rix-git-mirror /usr/bin/python3.12 tests/online_backup_s3.py
 ```
 
