@@ -127,7 +127,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: vixcpp/registry-web
-          ref: 4f13b9766e2d3cbfa3da7249aa2c18b98ed8a642
+          ref: 572f6875bed72e3424c97e5139c2c8f27689327b
           path: registry-web
       - uses: actions/setup-node@v4
         with:

@@ -217,7 +217,12 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
             frontend_environment = dict(env, VITE_REGISTRY_API_URL=endpoint,
                                         VIX_REGISTRY_WEB_CERT=str(cert),
                                         VIX_REGISTRY_WEB_KEY=str(tls_key))
-            web = subprocess.Popen(["npm", "run", "dev", "--", "--port", str(web_port),
+            # Exercise the built frontend. The development server can serve
+            # index.html before transforming the Vue module graph, so an
+            # immediate headless-browser snapshot can observe an unrendered
+            # shell despite a healthy application.
+            run(["npm", "run", "build"], frontend, frontend_environment, timeout=120)
+            web = subprocess.Popen(["npm", "run", "preview", "--", "--port", str(web_port),
                                     "--strictPort"], cwd=frontend, env=frontend_environment,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                    start_new_session=True)
