@@ -1,0 +1,22 @@
+[Unit]
+Description=Verified encrypted Vix Registry online checkpoint
+After=network-online.target vix-registry.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=vix-registry
+Group=vix-registry
+EnvironmentFile=/etc/vix-registry/backup-environment
+WorkingDirectory=/opt/vix-registry/current
+ExecStart=/usr/bin/python3 /opt/vix-registry/current/ops/online_backup.py create --data-root /var/lib/vix-registry --signing-key /etc/vix-registry/signing.raw --registry-id vix --staging-root /var/lib/vix-registry/backup-staging --remote ${VIX_REGISTRY_BACKUP_REMOTE} --recovery-public-key /etc/vix-registry/recovery.pub --validator /opt/vix-registry/current/registry_server --registry-config /etc/vix-registry/registry.toml
+TimeoutStartSec=45min
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/vix-registry
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+

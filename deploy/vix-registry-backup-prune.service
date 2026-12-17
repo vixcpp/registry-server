@@ -1,0 +1,21 @@
+[Unit]
+Description=Verify and prune encrypted Vix Registry backup generations
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=vix-registry
+Group=vix-registry
+EnvironmentFile=/etc/vix-registry/backup-environment
+WorkingDirectory=/opt/vix-registry/current
+ExecStart=/usr/bin/python3 /opt/vix-registry/current/ops/online_backup.py prune --staging-root /var/lib/vix-registry/backup-staging --remote ${VIX_REGISTRY_BACKUP_REMOTE} --daily 7 --weekly 4 --monthly 12
+TimeoutStartSec=45min
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ReadWritePaths=/var/lib/vix-registry
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX

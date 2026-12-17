@@ -1,0 +1,11 @@
+[Unit]
+Description=Hourly Vix Registry encrypted online checkpoint
+
+[Timer]
+OnCalendar=hourly
+Persistent=true
+RandomizedDelaySec=5min
+Unit=vix-registry-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -13,6 +13,7 @@ import ssl
 import subprocess
 import tempfile
 import time
+import tomllib
 import urllib.error
 import urllib.request
 
@@ -216,7 +217,12 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
             frontend_environment = dict(env, VITE_REGISTRY_API_URL=endpoint,
                                         VIX_REGISTRY_WEB_CERT=str(cert),
                                         VIX_REGISTRY_WEB_KEY=str(tls_key))
-            web = subprocess.Popen(["npm", "run", "dev", "--", "--port", str(web_port),
+            # Exercise the built frontend. The development server can serve
+            # index.html before transforming the Vue module graph, so an
+            # immediate headless-browser snapshot can observe an unrendered
+            # shell despite a healthy application.
+            run(["npm", "run", "build"], frontend, frontend_environment, timeout=120)
+            web = subprocess.Popen(["npm", "run", "preview", "--", "--port", str(web_port),
                                     "--strictPort"], cwd=frontend, env=frontend_environment,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                    start_new_session=True)
@@ -242,6 +248,15 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
                 assert browser.returncode == 0, browser.stderr[-2000:]
                 assert "A tiny library that returns the answer." in browser.stdout, browser.stdout[-3000:]
                 assert "vix add acme/answer" in browser.stdout
+                unavailable = subprocess.run([
+                    "google-chrome", "--headless=new", "--no-sandbox", "--disable-gpu",
+                    "--disable-dev-shm-usage", "--no-proxy-server",
+                    "--ignore-certificate-errors", f"--user-data-dir={base / 'chrome-missing-version'}",
+                    "--virtual-time-budget=6000", "--dump-dom",
+                    f"https://localhost:{web_port}/acme/answer/versions/9.9.9"],
+                    capture_output=True, text=True, timeout=25)
+                assert unavailable.returncode == 0, unavailable.stderr[-2000:]
+                assert "This package version is unavailable." in unavailable.stdout
             finally:
                 os.killpg(web.pid, signal.SIGTERM)
                 try:
@@ -429,8 +444,189 @@ with tempfile.TemporaryDirectory(prefix="vix-registry-server-") as temporary:
             except OSError: time.sleep(0.05)
         else: raise AssertionError("retired-key Registry did not become ready")
         run(["vix", "update"], consumer, env)
+        if os.environ.get("REGISTRY_ONLINE_BACKUP_FIXTURE"):
+            # The encrypted remote is local to this fixture. The source service
+            # stays live during capture; restoration starts from empty paths.
+            rclone_config = base / "rclone.conf"
+            secret = run(["rclone", "obscure", "fixture-backup-password"], ROOT, env).stdout.strip()
+            s3_endpoint = os.environ.get("REGISTRY_BACKUP_S3_ENDPOINT")
+            disk = (f'[disk]\ntype = s3\nprovider = Other\naccess_key_id = fixture\n'
+                    f'secret_access_key = fixture\nendpoint = {s3_endpoint}\n'
+                    'force_path_style = true\n') if s3_endpoint else f'[disk]\ntype = local\n'
+            target = 'disk:registry-fixture/backup' if s3_endpoint else f'disk:{base / "encrypted-remote"}'
+            rclone_config.write_text(
+                disk + f'\n[encrypted]\ntype = crypt\nremote = {target}\npassword = {secret}\n')
+            rclone_config.chmod(0o600)
+            backup_env = dict(env, RCLONE_CONFIG=str(rclone_config))
+            backup = ROOT / "deploy/online_backup.py"
+            creation_script = (ROOT / "tests/online_backup_race.py"
+                               if os.environ.get("REGISTRY_BACKUP_RACE_FIXTURE") else backup)
+            race_options = (["--publisher", str(publisher), "--vix", str(Path(env.get("VIX_CLI_UNDER_TEST") or shutil.which("vix")))]
+                            if os.environ.get("REGISTRY_BACKUP_RACE_FIXTURE") else [])
+            created = run(["/usr/bin/python3.12", str(creation_script),
+                           *([] if race_options else ["create"]), *race_options,
+                           "--data-root", str(data_root), "--signing-key", str(next_private),
+                           "--registry-id", "vix", "--staging-root", str(base / "staging"),
+                           "--remote", "encrypted:registry",
+                           "--recovery-public-key", str(recovery_public),
+                           "--validator", str(executable), "--registry-config", str(config)],
+                          ROOT, backup_env, timeout=120)
+            generation = json.loads(created.stdout)["generation"]
+            if race_options:
+                assert 'version = "1.3.0"' in package_manifest.read_text()
+            restored_data, restored_key = base / "restored", base / "restored.raw"
+            restored = ["/usr/bin/python3.12", str(backup), "restore",
+                        "--data-root", str(restored_data), "--signing-key", str(restored_key),
+                        "--generation", generation, "--minimum-sequence", "1",
+                        "--remote", "encrypted:registry",
+                        "--recovery-public-key", str(recovery_public),
+                        "--validator", str(executable), "--registry-config", str(config)]
+            run(restored, ROOT, backup_env, timeout=120)
+            assert restored_key.read_bytes() == next_private.read_bytes()
+            assert (restored_data / "platform.sqlite").is_file()
+            assert len(list((restored_data / "objects/sha256").glob("*/*"))) >= 2
+            source_history = sorted((data_root / "metadata/v1/registries/vix/snapshots").rglob("*.toml"))
+            restored_history = sorted((restored_data / "metadata/v1/registries/vix/snapshots").rglob("*.toml"))
+            assert len(source_history) > 2 and len(restored_history) == len(source_history)
+            run(restored, ROOT, backup_env, success=False, timeout=120)
+            too_old = restored.copy()
+            too_old[too_old.index("--data-root") + 1] = str(base / "too-old-data")
+            too_old[too_old.index("--signing-key") + 1] = str(base / "too-old-key")
+            too_old[too_old.index("--minimum-sequence") + 1] = "999999999"
+            run(too_old, ROOT, backup_env, success=False, timeout=120)
+            assert not (base / "too-old-data").exists()
+            signed_head = tomllib.loads((data_root / "metadata/v1/registries/vix/head.toml").read_text())
+            observation = (data_root / "metadata/v1/registries/vix/snapshots" /
+                           str(signed_head["sequence"]) / "sha256" /
+                           signed_head["snapshot-digest"].removeprefix("sha256:") /
+                           "publishers/acme/packages/answer.toml")
+            original_observation = observation.read_bytes()
+            assert b'version = "1.0.0"' in original_observation
+            observation.write_bytes(original_observation.replace(
+                b'version = "1.0.0"', b'version = "9.0.0"', 1))
+            try:
+                invalid_backup = run(["/usr/bin/python3.12", str(backup), "create",
+                                      "--data-root", str(data_root), "--signing-key", str(next_private),
+                                      "--registry-id", "vix", "--staging-root", str(base / "staging"),
+                                      "--remote", "encrypted:registry",
+                                      "--recovery-public-key", str(recovery_public),
+                                      "--validator", str(executable), "--registry-config", str(config)],
+                                     ROOT, backup_env, success=False, timeout=120)
+                assert "Registry rejected" in invalid_backup.stderr
+            finally:
+                observation.write_bytes(original_observation)
+            second = run(["/usr/bin/python3.12", str(backup), "create",
+                          "--data-root", str(data_root), "--signing-key", str(next_private),
+                          "--registry-id", "vix", "--staging-root", str(base / "staging"),
+                          "--remote", "encrypted:registry",
+                          "--recovery-public-key", str(recovery_public),
+                          "--validator", str(executable), "--registry-config", str(config)],
+                         ROOT, backup_env, timeout=120)
+            second_generation = json.loads(second.stdout)["generation"]
+            incomplete_generation = time.strftime("%Y%m%d%H%M%S", time.gmtime()) + "-abcdef123456"
+            partial_manifest = base / "partial-manifest.json"
+            partial_manifest.write_text("{}\n")
+            run(["rclone", "copyto", str(partial_manifest),
+                 "encrypted:registry/generations/" + incomplete_generation + "/manifest.json"],
+                ROOT, backup_env, timeout=120)
+            prune_command = ["/usr/bin/python3.12", str(backup), "prune",
+                             "--staging-root", str(base / "staging"), "--remote", "encrypted:registry",
+                             "--daily", "1", "--weekly", "0", "--monthly", "0"]
+            run(prune_command, ROOT, backup_env, success=False, timeout=120)
+            discard_command = ["/usr/bin/python3.12", str(backup), "discard-incomplete",
+                               "--staging-root", str(base / "staging"), "--remote", "encrypted:registry",
+                               "--generation", second_generation]
+            run(discard_command, ROOT, backup_env, success=False, timeout=120)
+            run(["rclone", "copyto", str(partial_manifest),
+                 "encrypted:unprotected/generations/" + incomplete_generation + "/manifest.json"],
+                ROOT, backup_env, timeout=120)
+            unprotected = discard_command.copy()
+            unprotected[unprotected.index("--remote") + 1] = "encrypted:unprotected"
+            unprotected[-1] = incomplete_generation
+            refused = run(unprotected, ROOT, backup_env, success=False, timeout=120)
+            assert "no other complete generation" in refused.stderr
+            discard_command[-1] = incomplete_generation
+            discarded = run(discard_command, ROOT, backup_env, timeout=120)
+            assert json.loads(discarded.stdout)["result"] == "discarded-incomplete"
+            pruned = run(prune_command, ROOT, backup_env, timeout=120)
+            assert json.loads(pruned.stdout)["retained"] == [second_generation]
+            assert json.loads(pruned.stdout)["generations_removed"] == 1
+            backup_status = run(["/usr/bin/python3.12", str(backup), "status",
+                                 "--remote", "encrypted:registry", "--max-age-hours", "1"],
+                                ROOT, backup_env, timeout=120)
+            assert json.loads(backup_status.stdout)["result"] == "fresh"
+            operations = run(["/usr/bin/python3.12", str(ROOT / "deploy/registry_status.py"),
+                              "--api-url", endpoint, "--data-root", str(data_root),
+                              "--certificate", str(cert), "--backup-remote", "encrypted:registry",
+                              "--minimum-free-bytes", "0", "--minimum-free-inodes", "0"],
+                             ROOT, backup_env, success=False, timeout=120)
+            operational_status = json.loads(operations.stdout)
+            assert operational_status["health"]["ok"] and operational_status["ready"]["ok"]
+            assert operational_status["backup"]["ok"] and not operational_status["certificate"]["ok"]
+            second_restore = restored.copy()
+            second_restore[second_restore.index("--data-root") + 1] = str(base / "second-data")
+            second_restore[second_restore.index("--signing-key") + 1] = str(base / "second-key")
+            second_restore[second_restore.index("--generation") + 1] = second_generation
+            run(second_restore, ROOT, backup_env, timeout=120)
+            assert len(list((base / "second-data/objects/sha256").glob("*/*"))) >= 2
+            forged = base / "forged-manifest.json"
+            forged.write_text('{"format":1,"files":{}}\n')
+            run(["rclone", "copyto", str(forged),
+                 "encrypted:registry/generations/" + second_generation + "/manifest.json"],
+                ROOT, backup_env)
+            refused = second_restore.copy()
+            refused[refused.index("--data-root") + 1] = str(base / "refused-data")
+            refused[refused.index("--signing-key") + 1] = str(base / "refused-key")
+            run(refused, ROOT, backup_env, success=False, timeout=120)
+            assert not (base / "refused-data").exists()
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(timeout=15) == 0, process.stderr.read()
+            restored_config = base / "restored.toml"
+            restored_config.write_text(config.read_text().replace(str(data_root), str(restored_data))
+                                       .replace(str(next_private), str(restored_key)))
+            process = subprocess.Popen([str(executable), str(restored_config)], cwd=deployment,
+                                       env=service_env, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True)
+            for _ in range(100):
+                if process.poll() is not None:
+                    raise AssertionError(f"restored Registry failed: {process.stderr.read()}")
+                try:
+                    if request(endpoint + "/ready", cert)[0] == 200: break
+                except OSError: time.sleep(0.05)
+            else: raise AssertionError("restored Registry did not become ready")
+            restored_catalog = json.loads(request(endpoint + "/api/v1/catalog", cert)[1])
+            assert restored_catalog["total"] == 2
+            assert request(endpoint + "/api/v1/catalog/acme/answer/versions/1.1.0/download", cert)[0] == 200
+        if os.environ.get("REGISTRY_STORAGE_FIXTURE"):
+            process.send_signal(signal.SIGTERM)
+            assert process.wait(timeout=15) == 0, process.stderr.read()
+            limited_config = base / "storage-limited.toml"
+            limited_config.write_text(config.read_text().replace(
+                'maximum-publication-bytes = 8388608',
+                'maximum-publication-bytes = 8388608\nminimum-free-bytes = 1099511627776'))
+            before = (data_root / "metadata/v1/registries/vix/head.toml").read_bytes()
+            process = subprocess.Popen([str(executable), str(limited_config)], cwd=deployment,
+                                       env=service_env, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True)
+            for _ in range(100):
+                if process.poll() is not None:
+                    raise AssertionError(f"storage-limited Registry failed: {process.stderr.read()}")
+                try:
+                    if request(endpoint + "/health", cert)[0] == 200: break
+                except OSError: time.sleep(0.05)
+            else: raise AssertionError("storage-limited Registry did not start")
+            assert request(endpoint + "/ready", cert)[0] == 503
+            current_version = '1.3.0' if os.environ.get("REGISTRY_BACKUP_RACE_FIXTURE") else '1.2.0'
+            package_manifest.write_text(package_manifest.read_text().replace(
+                f'version = "{current_version}"', 'version = "1.4.0"'))
+            refused = run(["vix", "publish"], publisher, env, success=False)
+            assert "insufficient_storage" in refused.stderr or "507" in refused.stderr
+            assert (data_root / "metadata/v1/registries/vix/head.toml").read_bytes() == before
         print("Registry end-to-end passed: versions, metadata, signed resolution, recovery-key rotation and retirement, integrity rejection, completed and interrupted downloads, build, run, offline reuse, restart" +
-              (", live frontend package page" if frontend else ""))
+              (", live frontend package page" if frontend else "") +
+              (", encrypted online backup and populated restore" if os.environ.get("REGISTRY_ONLINE_BACKUP_FIXTURE") else "") +
+              (", concurrent publication retry" if os.environ.get("REGISTRY_BACKUP_RACE_FIXTURE") else "") +
+              (", storage admission" if os.environ.get("REGISTRY_STORAGE_FIXTURE") else ""))
     finally:
         if process.poll() is None:
             process.send_signal(signal.SIGTERM)

@@ -6,12 +6,15 @@ key-id = "replace-with-production-key-id"
 port = 8443
 data-root = "/var/lib/vix-registry"
 signing-key-file = "/etc/vix-registry/signing.raw"
+trust-manifest-file = "/etc/vix-registry/trust.toml"
+recovery-public-key-file = "/etc/vix-registry/recovery.pub"
 tls-certificate-file = "/etc/vix-registry/backend.pem"
 tls-private-key-file = "/etc/vix-registry/backend.key"
 maximum-publication-bytes = 8388608
 maximum-packages-per-publisher = 1000
 maximum-versions-per-package = 1000
 maximum-publisher-bytes = 2147483648
+minimum-free-bytes = 536870912
 
 [server]
 max-active-connections = 32

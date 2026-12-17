@@ -1,0 +1,154 @@
+name: Registry production engineering
+
+on:
+  push:
+    branches: [engineering/production-readiness, main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  registry:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      VIX_VERSION: 3.0.1
+      VIX_SOURCE_SHA: bc804a0c9bdea0f810c4eb67fb7c0a21eb87619c
+      VIX_CLI_SHA: 484e4c92819ad6144dfcc9de8dbafb5b0845359a
+      RIX_REVISION: 67440a5e4092555f61aa04dd1dedd4779a380c1c
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install fixture and compiler dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential git curl openssl libsqlite3-dev rclone nginx logrotate \
+            python3.12-venv python3-cryptography
+      - name: Verify the signed official Vix release manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          base="https://github.com/vixcpp/vix/releases/download/v${VIX_VERSION}"
+          curl --fail --location --retry 3 "$base/release-manifest.toml" \
+            --output "$RUNNER_TEMP/release-manifest.toml"
+          curl --fail --location --retry 3 "$base/release-signature.toml" \
+            --output "$RUNNER_TEMP/release-signature.toml"
+          curl --fail --location --retry 3 \
+            "https://raw.githubusercontent.com/vixcpp/vix/${VIX_SOURCE_SHA}/scripts/next_release_sequence.py" \
+            --output "$RUNNER_TEMP/next_release_sequence.py"
+          echo "b29d25e923e4d3d98cfc3f1e8a200b01b4896269c1fefcb933e2e9b4493fd101  $RUNNER_TEMP/next_release_sequence.py" \
+            | sha256sum --check
+          next_sequence="$(python3 "$RUNNER_TEMP/next_release_sequence.py" \
+            --manifest "$RUNNER_TEMP/release-manifest.toml" \
+            --signature "$RUNNER_TEMP/release-signature.toml" \
+            --key-id vix-release-2026-01 \
+            --public-key 1deb80c4346d314805a785126b99471caacd1d052860dd1b21d34bce265a32eb \
+            --openssl /usr/bin/openssl)"
+          test "$next_sequence" = 195
+          python3 - <<'PY'
+          import os, pathlib, re, tomllib
+          root = pathlib.Path(os.environ['RUNNER_TEMP'])
+          release = tomllib.loads((root / 'release-manifest.toml').read_text())
+          version = os.environ['VIX_VERSION']
+          assert release['format'] == 1 and release['generation'] == 'current'
+          assert release['version'] == version and release['channel'] == 'stable'
+          assert release['sequence'] == 194
+          artifacts = release['artifact']
+          assert len(artifacts) == 5
+          assert {item['host'] for item in artifacts} == {
+              'x86_64-linux-gnu', 'aarch64-linux-gnu', 'x86_64-windows-msvc',
+              'x86_64-macos', 'aarch64-macos'}
+          linux = next(item for item in artifacts if item['host'] == 'x86_64-linux-gnu')
+          archive = f'vix-x86_64-linux-gnu-{version}.tar.gz'
+          assert linux['id'] == 'host-x86_64-linux-gnu' and linux['archive'] == 'tar.gz'
+          assert linux['location'] == f'https://github.com/vixcpp/vix/releases/download/v{version}/{archive}'
+          assert re.fullmatch(r'sha256:[0-9a-f]{64}', linux['digest'])
+          assert isinstance(linux['size'], int) and linux['size'] > 0
+          with open(os.environ['GITHUB_ENV'], 'a') as output:
+              print('VIX_ARCHIVE_SHA256=' + linux['digest'][7:], file=output)
+              print('VIX_ARCHIVE_SIZE=' + str(linux['size']), file=output)
+          PY
+      - name: Download and verify the official complete Vix archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="vix-x86_64-linux-gnu-${VIX_VERSION}.tar.gz"
+          curl --fail --location --retry 3 \
+            "https://github.com/vixcpp/vix/releases/download/v${VIX_VERSION}/${archive}" \
+            --output "$RUNNER_TEMP/$archive"
+          printf '%s  %s\n' "$VIX_ARCHIVE_SHA256" "$RUNNER_TEMP/$archive" | sha256sum --check
+          test "$(stat -c %s "$RUNNER_TEMP/$archive")" = "$VIX_ARCHIVE_SIZE"
+          mkdir -p "$RUNNER_TEMP/vix"
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/vix"
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          info = tomllib.loads((pathlib.Path(os.environ['RUNNER_TEMP']) /
+              'vix/share/vix/release-build-info.toml').read_text())
+          assert info['source_sha'] == os.environ['VIX_SOURCE_SHA'], info
+          assert info['cli'] == os.environ['VIX_CLI_SHA'], info
+          assert info['cli_version'] == os.environ['VIX_VERSION'], info
+          assert info['sdk'] == os.environ['VIX_VERSION'], info
+          PY
+          echo "$RUNNER_TEMP/vix/bin" >> "$GITHUB_PATH"
+          echo "VIX_CLI_UNDER_TEST=$RUNNER_TEMP/vix/bin/vix" >> "$GITHUB_ENV"
+      - name: Verify locked Rix source and prepare isolated Python fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, tomllib
+          lock = tomllib.loads(pathlib.Path('vix.lock').read_text())
+          revision = os.environ['RIX_REVISION']
+          assert len(lock['roots']) == 1 and lock['roots'][0]['declared']['commit'] == revision
+          assert len(lock['nodes']) == 1 and lock['nodes'][0]['commit'] == revision
+          PY
+          git clone --mirror https://github.com/rixcpp/rix.git "$RUNNER_TEMP/rix-mirror"
+          git --git-dir="$RUNNER_TEMP/rix-mirror" cat-file -e "${RIX_REVISION}^{commit}"
+          echo "RIX_GIT_MIRROR=$RUNNER_TEMP/rix-mirror" >> "$GITHUB_ENV"
+          git config --file "$RUNNER_TEMP/registry-gitconfig" \
+            "url.file://$RUNNER_TEMP/rix-mirror.insteadOf" \
+            https://github.com/rixcpp/rix.git
+          echo "GIT_CONFIG_GLOBAL=$RUNNER_TEMP/registry-gitconfig" >> "$GITHUB_ENV"
+          python3 -m venv "$RUNNER_TEMP/registry-venv"
+          "$RUNNER_TEMP/registry-venv/bin/python" -m pip install -r tests/requirements-s3.txt
+          echo "$RUNNER_TEMP/registry-venv/bin" >> "$GITHUB_PATH"
+      - name: Build and run native Registry contract
+        run: |
+          vix install
+          vix build registry_server -r
+          vix test
+      - name: Exercise signed protocol, OAuth fixture and cold recovery
+        run: |
+          python tests/registry_e2e.py
+          python tests/platform_auth_e2e.py
+          python tests/deployment_backup.py
+      - uses: actions/checkout@v4
+        with:
+          repository: vixcpp/registry-web
+          ref: 572f6875bed72e3424c97e5139c2c8f27689327b
+          path: registry-web
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: registry-web/package-lock.json
+      - name: Exercise the actual frontend against the local HTTPS Registry
+        run: |
+          npm ci --prefix registry-web --audit=true
+          REGISTRY_FRONTEND="$GITHUB_WORKSPACE/registry-web" python tests/registry_e2e.py
+      - name: Exercise encrypted online backup, concurrent publication and storage admission
+        env:
+          REGISTRY_ONLINE_BACKUP_FIXTURE: '1'
+          REGISTRY_BACKUP_RACE_FIXTURE: '1'
+          REGISTRY_STORAGE_FIXTURE: '1'
+        run: python tests/registry_e2e.py
+      - name: Exercise populated encrypted backup over S3-compatible storage
+        run: python tests/online_backup_s3.py
+      - name: Check Python and deployment unit syntax
+        run: |
+          python -m py_compile deploy/online_backup.py deploy/registry_status.py \
+            tests/registry_e2e.py tests/platform_auth_e2e.py tests/online_backup_s3.py \
+            tests/deployment_syntax.py
+          python tests/deployment_syntax.py

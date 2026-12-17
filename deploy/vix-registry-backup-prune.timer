@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Vix Registry backup retention
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30min
+Unit=vix-registry-backup-prune.service
+
+[Install]
+WantedBy=timers.target
